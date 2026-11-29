@@ -329,3 +329,42 @@ func f() { print(1); }
 let y = f();
 --- error
 would get no value
+
+=== return without a value leaves a function without one
+import std::option::{Option};
+enum K { A, B; }
+func f(x: int32) {
+  if x > 0
+    return;
+  print(x);
+}
+func g(o: Option<int32>) {
+  let v = o ?? return;
+  print(v);
+}
+func h(k: K) {
+  match k {
+    K::A => return,
+    K::B => print(2),
+  }
+  print(3);
+}
+f(1);
+f(-1);
+g(Option::None);
+g(Some(7));
+h(K::A);
+h(K::B);
+--- output
+-1
+7
+2
+3
+
+=== return without a value in a function giving one
+func f() -> int32 {
+  return;
+}
+print(f());
+--- error
+this function returns 'int32', so 'return' needs a value

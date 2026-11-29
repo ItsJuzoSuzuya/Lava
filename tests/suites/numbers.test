@@ -361,3 +361,26 @@ A
 66
 x
 104
+
+=== the limits of an integer type
+print(int8::MIN);
+print(uint8::MAX);
+print(int32::MAX);
+print(uint32::MAX);
+print(int64::MIN);
+print(uint64::MAX);
+let n: int64 = 7;
+print(n <= uint32::MAX);
+--- output
+-128
+255
+2147483647
+4294967295
+-9223372036854775808
+18446744073709551615
+true
+
+=== an integer type only has the constants MAX and MIN
+print(int32::FOO);
+--- error
+'int32' has no constant 'FOO', only 'MAX' and 'MIN'

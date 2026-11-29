@@ -30,10 +30,10 @@ pub class Bucket<K, V> {
       self.entries.push(key, value);
   }
 
-  pub func get(&self, key: K) -> Option<V> {
+  pub func get(&self, key: K) -> Option<&V> {
     for entry in self.entries {
       if entry.0 == key 
-        return entry.1;
+        return &entry.1;
     }
 
     return None;
@@ -48,7 +48,7 @@ pub class HashMap<Key: Hash, Value> {
     self.buckets[index].put(key, value);
   }
 
-  pub func get(&self, key: Key) -> Option<Value> {
+  pub func get(&self, key: Key) -> Option<&Value> {
     let index = key.hash() % self.buckets.len();
     return self.buckets[index].get(key);
   }

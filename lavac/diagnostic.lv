@@ -7,6 +7,7 @@ import token;
 import lexer;
 import operators;
 import std::string::{Print};
+import expression;
 
 pub class Diagnostic {
   pub error: CompileError;
@@ -106,6 +107,25 @@ pub enum SemanticError {
     rhs: type::Type,
     span: Span
   },
+  IntegerOverflow => {
+    expr: String,
+    ty: type::Type,
+    span: Span
+  },
+  IntUnfit => {
+    value: String,
+    ty: type::Type,
+    span: Span
+  },
+  InvalidUnary => {
+    op: UnaryOp,
+    ty: type::Type,
+    span: Span
+  },
+  MixedSignedness => {
+    expr: String,
+    span: Span
+  },
   NotImplementedYet => {
     feature: String,
     span: Span
@@ -114,12 +134,16 @@ pub enum SemanticError {
     name: String,
     span: Span
   },
-  TypeValueMismatch => {
-    var: String,
+  TypeMismatch => {
     type: type::Type,
-    val_type: type::Type,
+    expected: type::Type,
+    context: String,
     span: Span
   },
+  UndefinedFunction => {
+    obj_ty: Option<type::Type>,
+    function: Token,
+  }
   UnknownVariable => {
     name: String,
     span: Span
@@ -127,13 +151,22 @@ pub enum SemanticError {
   
   pub func message(&self) -> String {
     match self {
-      SemanticError::ArrayElementMismatch(expected, got, _) => "array element is '" + expected.to_string() + "', but the first element made it '" + got.to_string() + "'"
+      SemanticError::ArrayElementMismatch(expected, got, _) => "array element is '" + got.to_string() + "', but the first element made it '" + expected.to_string() + "'"
       SemanticError::EmptyArrayUndefined(_) => "empty arrays have no defined use case"
       SemanticError::ConstantExpected(context, _) => context + " must be constant"
       SemanticError::InvalidOperands(op, lhs, rhs, _) => "The '" + op.to_string() + "' operation can't be used on '" + lhs.to_string() + "' and '" + rhs.to_string() + "'"
+      SemanticError::IntegerOverflow(expr, ty, _) => "'" + expr + "' overflows '" + ty.to_string() + "'"
+      SemanticError::IntUnfit(value, ty, _) => "'" + value + "' doesn't fit into '" + ty.to_string() + "'"
+      SemanticError::InvalidUnary(op, ty, _) => "'" + op.to_string() + "' can't be used on '" + ty.to_string() + "'"
+      SemanticError::MixedSignedness(expr, _) => "can't combine signed and unsigned values in '" + expr + "', convert one with 'as'"
       SemanticError::NotImplementedYet(feature, _) => feature + " not implemented yet"
       SemanticError::ReassignToImmutableVariable(var, _) => "'" + var + "' can't be changed, declare it with `mut`"
-      SemanticError::TypeValueMismatch(_, type, val_ty, _) => "Defined type '" + type.to_string() + "' didn't match the values type '" + val_ty.to_string() + "'"
+      SemanticError::TypeMismatch(type, expected, context, _) => "expected '" + expected.to_string() + "' " + context +  ", got '" + type.to_string() + "'"
+      SemanticError::UndefinedFunction(obj_ty, function) => "unknown function'" + function.as_string() + "'" + 
+          (match obj_ty { 
+            Some(ty) => " on " + ty.to_string() 
+            None => ""})
+
       SemanticError::UnknownVariable(name, _) => "'" + name + "' is an undefined variable"
     }
   } 
@@ -143,12 +176,16 @@ pub enum SemanticError {
       SemanticError::ArrayElementMismatch(_,_,span) => span
       SemanticError::EmptyArrayUndefined(span) => span
       SemanticError::ConstantExpected(_, span) => span
+      SemanticError::IntegerOverflow(_, _, span) => span
+      SemanticError::IntUnfit(_, _, span) => span
+      SemanticError::InvalidUnary(_,_,span) => span
       SemanticError::InvalidOperands(_, _, _, span) => span
+      SemanticError::MixedSignedness(_,span) => span
       SemanticError::NotImplementedYet(_, span) => span
       SemanticError::ReassignToImmutableVariable(_, span) => span
-      SemanticError::TypeValueMismatch(_,_,_,span) => span
+      SemanticError::TypeMismatch(_,_,_,span) => span
+      SemanticError::UndefinedFunction(_, function) => function.span 
       SemanticError::UnknownVariable(_, span) => span
-
     }
   }
 }

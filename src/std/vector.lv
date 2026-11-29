@@ -125,6 +125,27 @@ pub class Vector<T> {
     return self.length == 0;
   }
 
+  // A new Vector with what `f` gives for every element, in order:
+  // `nums.map((x) => x * 2)` or `nums.map(double)`.
+  pub func map<U>(&self, f: func(&T) -> U) -> Vector<U> {
+    mut result = Vector<U>();
+    for item in self {
+      result.push(f(item));
+    }
+    return result;
+  }
+
+  // A new Vector with copies of the elements `keep` gives `true` for.
+  pub func filter(&self, keep: func(&T) -> bool) -> Vector<T> {
+    mut result = Vector<T>();
+    for item in self {
+      if keep(item) {
+        result.push(item.clone());
+      }
+    }
+    return result;
+  }
+
   func check_index(&self, index: uint64) {
     if index >= self.length {
       panic("index " + int_to_string(index as int64) + " is out of bounds for a Vector of length " + int_to_string(self.length as int64));

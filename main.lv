@@ -1,5 +1,7 @@
-mut x: int32[2] = [300, 200];
-print(x);
+mut x: int32 = 20;
+let y: uint8[2] = [1,2];
+y.len();
+let n: int8 = -5;
+print(n);
 
-let y = true;
-print(y);
+

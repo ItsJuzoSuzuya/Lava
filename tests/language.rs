@@ -192,6 +192,8 @@ fn run_suite(suite: &str) {
 #[test] fn functions()   { run_suite("functions"); }
 #[test] fn generics()    { run_suite("generics"); }
 #[test] fn generic_types() { run_suite("generic_types"); }
+#[test] fn globals()     { run_suite("globals"); }
+#[test] fn lambdas()     { run_suite("lambdas"); }
 #[test] fn lint()        { run_suite("lint"); }
 #[test] fn list_patterns() { run_suite("list_patterns"); }
 #[test] fn logic()       { run_suite("logic"); }

@@ -95,7 +95,12 @@ impl Codegen for Stmt {
             StmtKind::Return(expr) => {
                 // The return value is computed first, it may move a `Unique` out of a variable.
                 // `return log(x);` in a function without a value runs the call and returns nothing
-                let expr_val = expr.codegen(ctx);
+                // `return;` in a function without a value has nothing to compute
+                let expr_val = if expr.ty == Type::Void && matches!(&expr.kind, ExprKind::Tuple(values) if values.is_empty()) {
+                    None
+                } else {
+                    expr.codegen(ctx)
+                };
                 // The value is computed, temporaries of the expressions around the `return` are freed too
                 ctx.emit_temporary_drops(0);
                 ctx.emit_all_drops();
@@ -129,7 +134,7 @@ impl Codegen for Stmt {
                         continue;
                     }
                     let llvm_ty = ty.to_llvm(ctx);
-                    let ptr = ctx.build_entry_alloca(llvm_ty, name);
+                    let ptr = ctx.build_variable_slot(llvm_ty, name);
                     ctx.builder.build_store(ptr, item).unwrap();
                     if ctx.owns_memory(ty) {
                         ctx.push_owned_var(name.clone(), ptr, ty.clone());
@@ -146,7 +151,7 @@ impl Codegen for Stmt {
                 }
 
                 let llvm_ty = ty.to_llvm(ctx);
-                let ptr = ctx.build_entry_alloca(llvm_ty, name);
+                let ptr = ctx.build_variable_slot(llvm_ty, name);
 
                 // The variable owns its `Unique`, `Buffer` or the memory of its class
                 // and frees it at the end of the scope

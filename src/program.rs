@@ -84,6 +84,17 @@ pub fn check_modules(graph: &ModuleGraph) -> (Vec<CheckedModule>, Vec<CompileErr
             }
         }
     }
+    // Generic code nothing uses is checked on its own, in the program's modules and in
+    // the file being checked, like a std module opened in the editor. Its errors are
+    // located by their source, in the module declaring it
+    if checked.iter().all(|&ok| ok) {
+        let mut probed: Vec<String> = own_modules().map(|m| m.name.clone()).collect();
+        probed.extend(graph.modules.last().map(|m| m.name.clone()));
+        let found = sema.check_unused_generics(&probed);
+        if let Some(last) = module_errors.last_mut() {
+            last.extend(found);
+        }
+    }
     // Generic instances only have the methods some module called, so they're complete once
     // every module is checked. They're generated with the main file, after everything is declared
     if let Some(last) = instances.last_mut() {

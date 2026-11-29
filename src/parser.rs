@@ -1,6 +1,6 @@
 use std::{collections::HashMap, mem::discriminant};
 
-use crate::{declaration::{Declaration, DeclarationKind, Extern, ExternItem, TypeParam, Visibility}, diagnostic, expression::{Block, Expr, ExprKind, ListRest, MatchArm, Pattern, prelude_variant_enum}, field::Field, lexer::{LexError, LexErrorKind, Lexer}, param::Param, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
+use crate::{declaration::{Declaration, DeclarationKind, Extern, ExternItem, TypeParam, Visibility}, diagnostic, expression::{Block, Expr, ExprKind, LambdaParam, ListRest, MatchArm, Pattern, prelude_variant_enum}, field::Field, lexer::{LexError, LexErrorKind, Lexer}, param::Param, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
 
 /// Errors that can occur while parsing a source file.
 enum ParseError {
@@ -556,7 +556,7 @@ impl Parser {
             }
             (Token::Return, span) => {
                 self.consume();
-                leaving(Stmt::new(StmtKind::Return(self.next_expression()), span, Type::Unknown))
+                leaving(Stmt::new(StmtKind::Return(self.parse_return_value()), span, Type::Unknown))
             }
             (Token::Break, span) => {
                 self.consume();
@@ -652,6 +652,65 @@ impl Parser {
     /// Whether the `{` coming next after a variant in a pattern holds its named
     /// fields, like `Binary { lhs, .. }`, rather than opening the body after an
     /// `is`, like `if e is Light::Red { ... }`.
+    /// Whether a lambda like `(x) => x * 2` starts here, the `(` is consumed
+    /// already: its `)` is followed by `=>`.
+    fn lambda_ahead(&mut self) -> bool {
+        let checkpoint = self.lexer.checkpoint();
+        let mut depth = 1;
+        let is_lambda = loop {
+            match self.lexer.get_next_token().map(|(t, _)| t) {
+                Ok(Token::LParen) => depth += 1,
+                Ok(Token::RParen) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break matches!(self.lexer.get_next_token(), Ok((Token::ThickArrow, _)));
+                    }
+                }
+                Ok(Token::EOF) | Err(_) => break false,
+                Ok(_) => {}
+            }
+        };
+        self.lexer.rewind(checkpoint);
+        is_lambda
+    }
+
+    /// Parses a lambda `(x, y: int32) => value` or `(x) => { ... }`, the `(`
+    /// is consumed already.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lambda contains a syntax error.
+    fn parse_lambda(&mut self, span: Span) -> Expr {
+        let mut params = Vec::new();
+        while !matches!(self.peek_or_eof("in lambda parameters").0, Token::RParen) {
+            let (token, param_span) = self.expect(Token::Identifier(String::new()), "as lambda parameter");
+            let Token::Identifier(name) = token else { unreachable!() };
+            let ty = if matches!(self.peek().0, Token::Colon) {
+                self.consume(); // ':'
+                Some(self.parse_type().0)
+            } else {
+                None
+            };
+            params.push(LambdaParam { name: self.written(&name), ty, span: param_span });
+            if !matches!(self.peek_or_eof("in lambda parameters").0, Token::RParen) {
+                self.expect(Token::Comma, "between lambda parameters");
+            }
+        }
+        self.consume(); // ')'
+        self.expect(Token::ThickArrow, "after lambda parameters");
+
+        let prev_brace = self.allow_brace_init;
+        self.allow_brace_init = true;
+        let body = if matches!(self.peek_or_eof("lambda body").0, Token::LBrace) {
+            self.consume(); // '{'
+            self.parse_block_value()
+        } else {
+            Block::of_value(self.next_expression())
+        };
+        self.allow_brace_init = prev_brace;
+        Expr::new(ExprKind::Lambda { params, body, captures: Vec::new() }, span)
+    }
+
     fn field_pattern_ahead(&mut self) -> bool {
         let checkpoint = self.lexer.checkpoint();
         self.consume(); // '{'
@@ -1260,9 +1319,18 @@ impl Parser {
     ///
     /// Panics if the value is missing or isn't followed by `;`.
     fn parse_return(&mut self) -> StmtKind {
-        let expr = self.next_expression();
+        let expr = self.parse_return_value();
         self.expect(Token::Semicolon, "after return value");
         StmtKind::Return(expr)
+    }
+
+    /// Parses what follows `return`: its value, or the empty value `()` if
+    /// there's none, like in `return;` or a match arm `A => return,`.
+    fn parse_return_value(&mut self) -> Expr {
+        match self.peek() {
+            (Token::Semicolon | Token::Comma | Token::RBrace, span) => Expr::new(ExprKind::Tuple(Vec::new()), span),
+            _ => self.next_expression(),
+        }
     }
 
     /// Parses an import statement. `import` is already consumed.
@@ -1587,6 +1655,26 @@ impl Parser {
                 self.expect(Token::RParen, "at end of tuple type");
                 (Type::Tuple(types), span)
             }
+            // `func(T, U) -> R`, a function value. Without `-> R` it gives nothing
+            Token::Func => {
+                self.consume(); // 'func'
+                self.expect(Token::LParen, "after 'func' in function type");
+                let mut params = Vec::new();
+                while !matches!(self.peek_or_eof("in function type").0, Token::RParen) {
+                    params.push(self.parse_type().0);
+                    if !matches!(self.peek_or_eof("in function type").0, Token::RParen) {
+                        self.expect(Token::Comma, "between parameter types");
+                    }
+                }
+                self.expect(Token::RParen, "at end of function parameter types");
+                let ret = if matches!(self.peek().0, Token::Arrow) {
+                    self.consume(); // '->'
+                    self.parse_type().0
+                } else {
+                    Type::Void
+                };
+                (Type::Function { params, ret: Box::new(ret) }, span)
+            }
             Token::BAnd => {
                 self.consume(); // '&'
                 // `&[T]`, a slice of any length
@@ -1703,6 +1791,33 @@ impl Parser {
                     }
                 }
                 Some(Type::Tuple(items))
+            }
+            // A function type like `func(int32) -> bool`
+            Token::Func => {
+                self.consume(); // 'func'
+                if !matches!(self.next_token().0, Token::LParen) {
+                    return None;
+                }
+                let mut params = Vec::new();
+                if matches!(self.peek().0, Token::RParen) {
+                    self.consume();
+                } else {
+                    loop {
+                        params.push(self.try_parse_type()?);
+                        match self.next_token().0 {
+                            Token::Comma => {}
+                            Token::RParen => break,
+                            _ => return None,
+                        }
+                    }
+                }
+                let ret = if matches!(self.peek().0, Token::Arrow) {
+                    self.consume(); // '->'
+                    self.try_parse_type()?
+                } else {
+                    Type::Void
+                };
+                Some(Type::Function { params, ret: Box::new(ret) })
             }
             Token::Identifier(name) => {
                 self.consume();
@@ -2230,7 +2345,7 @@ impl Parser {
             // `value ?? return x`, `?? break` or `?? continue` leave instead of giving a default
             if op == Token::QuestionQuestion && matches!(cur, Token::Return | Token::Break | Token::Continue) {
                 let kind = match cur {
-                    Token::Return => StmtKind::Return(self.next_expression()),
+                    Token::Return => StmtKind::Return(self.parse_return_value()),
                     Token::Break => StmtKind::Break,
                     _ => StmtKind::Continue,
                 };
@@ -2293,6 +2408,10 @@ impl Parser {
             }
             // Parentheses group, like `(a + b) * c`, with commas they make a tuple like `(a, b)`
             Token::LParen => {
+                // `(x) => x * 2`, a lambda
+                if self.lambda_ahead() {
+                    return self.parse_lambda(span);
+                }
                 // `()`, the tuple of no values, like in `Ok(())`
                 if matches!(self.peek().0, Token::RParen) {
                     self.consume();
@@ -2325,6 +2444,10 @@ impl Parser {
             Token::Identifier(name) => self.parse_identifier(name, span.clone()),
             // `String(bytes, length)`, the constructor of the prelude's class
             Token::StringTy if matches!(self.peek().0, Token::LParen) => self.parse_function_call("String".to_string(), None, vec![]),
+            // The limits of an integer type, like `int32::MAX`
+            int @ (Token::Int8Ty | Token::Int16Ty | Token::Int32Ty | Token::Int64Ty
+                | Token::UInt8Ty | Token::UInt16Ty | Token::UInt32Ty | Token::UInt64Ty)
+                if matches!(self.peek().0, Token::ColonColon) => self.parse_colon_access(int.to_string(), vec![]),
             Token::True             => ExprKind::Boolean(true),
             Token::BAnd             => self.parse_refrence(),
             Token::SelfRef          => self.parse_identifier("self".to_string(), span.clone()),

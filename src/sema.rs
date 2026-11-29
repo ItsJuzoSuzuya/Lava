@@ -1,6 +1,6 @@
-use std::{cell::Cell, collections::{HashMap, HashSet}};
+use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}};
 
-use crate::{declaration::{Declaration, DeclarationKind, Extern, ExternItem, TypeParam, Visibility}, diagnostic::{self, CompileError}, module::{self, Import}, runtime, expression::{Block, Expr, ExprKind, MatchArm, Pattern, prelude_variant_enum}, field::Field, param::Param, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
+use crate::{declaration::{Declaration, DeclarationKind, Extern, ExternItem, TypeParam, Visibility}, diagnostic::{self, CompileError}, module::{self, Import}, runtime, expression::{Block, Expr, ExprKind, LambdaParam, MatchArm, Pattern, prelude_variant_enum}, field::Field, param::Param, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
 
 enum SemanticError {
     AmbiguousMethod { method: String, class: String, traits: Vec<String>, span: Span },
@@ -32,6 +32,8 @@ enum SemanticError {
     IfWithoutElse { span: Span },
     WithoutValue { what: &'static str, span: Span },
     NonExhaustiveMatch { span: Span },
+    /// The cases of an enum or bool without an arm, as written, like `Kind::C`.
+    MissingMatchArms { missing: Vec<String>, span: Span },
     ArrayLength { expected: u64, got: usize, span: Span },
     ArrayIndexOutOfRange { index: i64, len: u64, span: Span },
     EmptyArrayType { span: Span },
@@ -62,8 +64,18 @@ enum SemanticError {
     WrongTypeArgCount { function: String, expected: usize, got: usize, span: Span },
 }
 
+thread_local! {
+    /// While generic code is checked on its own, see [`Sema::check_unused_generics`],
+    /// the type mismatches found: their message and the two types.
+    static PROBE_MISMATCHES: std::cell::RefCell<Option<Vec<(String, Type, Type)>>> = const { std::cell::RefCell::new(None) };
+}
+
 impl SemanticError {
     fn throw(self, source: &str) -> ! {
+        let mismatch = match &self {
+            SemanticError::TypeMismatch { lhs, rhs, .. } => Some((lhs.clone(), rhs.clone())),
+            _ => None,
+        };
         let (line, col, msg) = match self {
             SemanticError::AmbiguousMethod { method, class, traits, span } =>
                 (span.line, span.col, format!("method '{}' of '{}' is ambiguous, it comes from the traits '{}'", method, class, traits.join("', '"))),
@@ -115,6 +127,10 @@ impl SemanticError {
                 (span.line, span.col, "an if giving a value needs an else, which gives one too".to_string()),
             SemanticError::WithoutValue { what, span } =>
                 (span.line, span.col, format!("this {} gives no value, but it's used as one", what)),
+            SemanticError::MissingMatchArms { missing, span } => {
+                let (is, them) = if missing.len() == 1 { ("is", "it") } else { ("are", "them") };
+                (span.line, span.col, format!("a match has to handle every case, '{}' {} missing, add arms for {} or a '_' arm", missing.join("', '"), is, them))
+            }
             SemanticError::NonExhaustiveMatch { span } =>
                 (span.line, span.col, "a match giving a value has to handle every case, add the missing variants or a '_' arm".to_string()),
             SemanticError::NotAList { ty, span } =>
@@ -190,6 +206,13 @@ impl SemanticError {
             SemanticError::UnknownVariant { enum_name, variant, span } =>
                 (span.line, span.col, format!("enum '{}' has no variant '{}'", enum_name, variant)),
         };
+        if let Some((lhs, rhs)) = mismatch {
+            PROBE_MISMATCHES.with(|found| {
+                if let Some(found) = found.borrow_mut().as_mut() {
+                    found.push((msg.clone(), lhs, rhs));
+                }
+            });
+        }
         diagnostic::throw(msg, Some(Span { line, col, len: 1 }), source)
     }
 }
@@ -222,6 +245,7 @@ struct Imports {
 /// An instance of a generic class or enum whose method bodies still have to
 /// be checked. That happens at the end of the module, since instances can be
 /// created while the module's own declarations are still being processed.
+#[derive(Clone)]
 struct PendingInstance {
     decl: Declaration,
     subst: HashMap<String, Type>,
@@ -234,6 +258,7 @@ struct PendingInstance {
 /// `Vector<Token>`. It's only checked once something calls it, so an instance
 /// only needs what its used methods need, like `T` having a default only for
 /// a constructor filling elements with defaults. See [`Sema::use_method`].
+#[derive(Clone)]
 struct LazyMethod {
     /// Index of its instance in [`Sema::type_instance_decls`].
     instance: usize,
@@ -245,6 +270,7 @@ struct LazyMethod {
 
 /// What [`Sema::check_type_instance`] passes on to the class or enum being
 /// checked: its methods are registered as [`LazyMethod`]s instead of checked.
+#[derive(Clone)]
 struct LazyInstance {
     instance: usize,
     template: GenericDecl,
@@ -254,6 +280,7 @@ struct LazyInstance {
 /// The type an impl method returns for a trait method returning `impl Trait`.
 /// Whether it implements the trait is checked at the end of the module, when
 /// all impls are known, see [`Sema::check_opaque_returns`].
+#[derive(Clone)]
 struct OpaqueReturn {
     ty: Type,
     /// Like `Iterator<int32>`.
@@ -300,10 +327,12 @@ enum Owner {
     Temporary,
     /// The variable, moving a binding moves out of it.
     Variable(String),
-    /// Something borrowed like `self.kind`, its bindings can only be read.
-    Borrowed,
+    /// Something borrowed like `self.kind`, its bindings can't be moved out
+    /// of. They may be changed if the reference may, like through a `mut &`.
+    Borrowed { mutable: bool },
 }
 
+#[derive(Clone)]
 pub struct Sema {
     scope: HashMap<String, (Type, bool)>,
     /// Params, return type, visibility and the name of the module the function is declared in.
@@ -390,6 +419,15 @@ pub struct Sema {
     /// Match bindings by name with the variable owning the matched value.
     /// Moving out of a binding moves out of that variable.
     binding_roots: HashMap<String, String>,
+    /// Names of the top-level variables the function being checked can use.
+    /// They're globals, the function only borrows them.
+    globals: HashSet<String>,
+    /// Top-level variables of the current module some function uses. The
+    /// top-level code can't move them out, the function could run afterwards.
+    used_globals: RefCell<HashSet<String>>,
+    /// Whether a lambda's body is checked, then [`Sema::globals`] are the
+    /// variables around it, which it can only read.
+    in_lambda: bool,
     /// Who owns the value the patterns being checked bind into, see [`Owner`].
     pattern_owner: Owner,
     /// Names bound by `value is pattern` expressions that are still in scope,
@@ -451,10 +489,16 @@ pub struct Sema {
     /// Whether the statement being checked used something whose type is
     /// unknown because of an earlier error. Its errors would only follow from that one.
     used_unknown: Cell<bool>,
+    /// Whether generic code is being checked on its own, with its type
+    /// parameters as types, see [`Sema::check_unused_generics`].
+    probing: bool,
+    /// The generic classes and enums checked on their own while probing.
+    probe_targets: Vec<String>,
 }
 
 /// A name bound by `value is pattern`, with what the name meant before, to
 /// put back once the binding is out of scope.
+#[derive(Clone)]
 struct IsBinding {
     name: String,
     scope: Option<(Type, bool)>,
@@ -501,10 +545,11 @@ impl Sema {
             generic_functions: HashMap::new(), generic_types: HashMap::new(), type_instances: HashMap::new(),
             pending_instances: Vec::new(), instances: Vec::new(), type_subst: HashMap::new(), expected_type: None,
             moved: HashSet::new(), borrowed: HashSet::new(), binding_roots: HashMap::new(),
+            globals: HashSet::new(), used_globals: RefCell::new(HashSet::new()), in_lambda: false,
             pattern_owner: Owner::Temporary, is_bindings: Vec::new(), keep_is_bindings: false, borrowing: false, field_object: false,
             source: String::new(), module: String::new(), current_return_type: None, oversized_literals: HashMap::new(), loop_depth: 0,
             externs: HashMap::new(), handles: HashSet::new(), handle_bases: HashMap::new(), method_target: None, method_target_used: Cell::new(false), imported_modules: Vec::new(), module_names: HashMap::new(), plain_names: HashMap::new(), ambiguous: HashMap::new(), aliases: HashMap::new(), imported_items: Vec::new(),
-            errors: Vec::new(), used_unknown: Cell::new(false),
+            errors: Vec::new(), used_unknown: Cell::new(false), probing: false, probe_targets: Vec::new(),
         };
         for builtin in runtime::builtins() {
             let params = builtin.params.iter().map(|(name, ty)| Param::builtin(name, ty.clone())).collect();
@@ -522,6 +567,8 @@ impl Sema {
         self.source = source;
         self.scope.clear();
         self.moved.clear();
+        self.globals.clear();
+        self.used_globals.get_mut().clear();
         self.imported_modules.clear();
         self.aliases.clear();
         self.ambiguous.clear();
@@ -722,7 +769,32 @@ impl Sema {
         if self.moved.contains(name) {
             SemanticError::UseAfterMove { var: name.to_string(), span: span.clone() }.throw(&self.source);
         }
+        // A local variable with the same name doesn't only borrow its value
+        if self.globals.contains(name) && self.borrowed.contains(name) {
+            self.used_globals.borrow_mut().insert(name.to_string());
+        }
         ty
+    }
+
+    /// Panics if `name` is a variable from around the lambda being checked,
+    /// which it can't change, it only has a copy.
+    fn check_not_captured(&self, name: &str, span: &Span) {
+        if self.in_lambda && self.globals.contains(name) && self.borrowed.contains(name) {
+            diagnostic::throw(
+                format!("a lambda can't change '{}', it only gets a copy of it when it's made", name),
+                Some(span.clone()), &self.source);
+        }
+    }
+
+    /// Panics if `name` is a top-level variable a function uses, and the
+    /// top-level code moves out of it. A variable hiding it is fine, it isn't
+    /// borrowed like the global.
+    fn check_global_move(&self, name: &str, span: &Span) {
+        if self.current_return_type.is_none() && self.borrowed.contains(name) && self.used_globals.borrow().contains(name) {
+            diagnostic::throw(
+                format!("can't move out of '{}', a function uses it, use '{}.clone()' for a copy", name, name),
+                Some(span.clone()), &self.source);
+        }
     }
 
     /// Whether values of `ty` own heap memory, so using one as a value moves
@@ -764,7 +836,8 @@ impl Sema {
             return false;
         }
         match ty {
-            Type::Shared(_) => true,
+            // What a lambda captured is shared by every copy of it
+            Type::Shared(_) | Type::Function { .. } => true,
             Type::Class(name) => self.classes.get(name)
                 .is_some_and(|fields| fields.iter().any(|f| self.has_shared(&f.ty, depth + 1))),
             Type::Enum(name) => self.enums.get(name)
@@ -965,6 +1038,7 @@ impl Sema {
     ///
     /// Panics if `name` only borrows its value.
     fn move_variable(&mut self, name: &str, span: &Span) {
+        self.check_global_move(name, span);
         if self.borrowed.contains(name) {
             SemanticError::CannotMoveBorrowed { what: name.to_string(), span: span.clone() }.throw(&self.source);
         }
@@ -988,6 +1062,7 @@ impl Sema {
             SemanticError::CannotMoveBorrowed { what: what.to_string(), span: span.clone() }.throw(&self.source);
         }
         let root = root.to_string();
+        self.check_global_move(&root, span);
         if self.borrowed.contains(&root) {
             SemanticError::CannotMoveBorrowed { what: what.to_string(), span: span.clone() }.throw(&self.source);
         }
@@ -1008,7 +1083,9 @@ impl Sema {
         let Some(root) = root_variable(scrutinee) else { return Owner::Temporary };
         let through_reference = self.scope.get(root).is_some_and(|(ty, _)| matches!(ty, Type::Ref(_) | Type::Slice(_)));
         if through_reference || self.borrowed.contains(root) {
-            Owner::Borrowed
+            // Through a `mut &` the matched value may be changed, through a `&` not
+            let mutable = self.scope.get(root).is_some_and(|(_, mutable)| *mutable);
+            Owner::Borrowed { mutable }
         } else {
             Owner::Variable(root.to_string())
         }
@@ -1024,7 +1101,13 @@ impl Sema {
         match self.pattern_owner.clone() {
             Owner::Temporary => {}
             Owner::Variable(root) => { self.binding_roots.insert(name.to_string(), root); }
-            Owner::Borrowed => { self.borrowed.insert(name.to_string()); }
+            Owner::Borrowed { mutable } => {
+                self.borrowed.insert(name.to_string());
+                // A binding of a value behind a `mut &` may change it, like its fields could
+                if let (true, Some(binding)) = (mutable, self.scope.get_mut(name)) {
+                    binding.1 = true;
+                }
+            }
         }
     }
 
@@ -1364,6 +1447,117 @@ impl Sema {
     /// The errors found since the last call, in the order they were found.
     pub fn take_errors(&mut self) -> Vec<CompileError> {
         std::mem::take(&mut self.errors)
+    }
+
+    /// Checks the generic functions, classes and enums declared in `modules`
+    /// that no code uses, so their errors show without a use, like in the
+    /// editor. Called once every module is checked.
+    ///
+    /// Each type parameter is a type of its own then. Only what can't work for
+    /// any type argument is an error, like returning a `V` where an `Option<&V>`
+    /// is expected. What depends on the type argument, like `==` or a method
+    /// on a `V`, is left to the instances. Nothing checked here is generated.
+    pub fn check_unused_generics(&self, modules: &[String]) -> Vec<CompileError> {
+        let probed = |generic: &GenericDecl| modules.contains(&generic.module) && generic.class.is_none() && generic.outer_subst.is_empty();
+        let mut types: Vec<String> = self.generic_types.iter()
+            .filter(|(name, generic)| probed(generic) && !self.type_instances.values().any(|(template, _)| template == *name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut functions: Vec<String> = self.generic_functions.iter()
+            .filter(|(name, generic)| probed(generic) && !self.functions.keys().any(|f| f.starts_with(&format!("{}<", name))))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if types.is_empty() && functions.is_empty() {
+            return Vec::new();
+        }
+        types.sort();
+        functions.sort();
+
+        // Errors in the code being probed count, not in what it uses, like std's `Vector<V>`
+        let sources: Vec<String> = types.iter().map(|name| &self.generic_types[name])
+            .chain(functions.iter().map(|name| &self.generic_functions[name]))
+            .map(|generic| generic.source.clone())
+            .collect();
+
+        let mut probe = self.clone();
+        probe.probing = true;
+        probe.probe_targets = types.clone();
+        probe.errors.clear();
+        PROBE_MISMATCHES.with(|found| *found.borrow_mut() = Some(Vec::new()));
+        for name in &types {
+            let generic = probe.generic_types[name].clone();
+            let (DeclarationKind::Class { type_params, .. } | DeclarationKind::Enum { type_params, .. }) = &generic.decl.kind else { continue };
+            let args = type_params.iter().map(|p| Type::Param(p.name.clone())).collect();
+            probe.recover(|s| s.instantiate_type(name, args, &generic.decl.span));
+        }
+        for name in &functions {
+            let generic = probe.generic_functions[name].clone();
+            let DeclarationKind::Function { type_params, .. } = &generic.decl.kind else { continue };
+            let subst = type_params.iter().map(|p| (p.name.clone(), Type::Param(p.name.clone()))).collect();
+            probe.recover(|s| s.instantiate_function(name, &generic, subst, &generic.decl.span));
+        }
+        loop {
+            if let Some(pending) = probe.pending_instances.pop() {
+                probe.recover(|s| s.check_type_instance(pending));
+            } else if let Some(method) = probe.used_methods.pop() {
+                probe.recover(|s| s.check_lazy_method(&method));
+            } else {
+                break;
+            }
+        }
+        let mismatches = PROBE_MISMATCHES.with(|found| found.borrow_mut().take()).unwrap_or_default();
+
+        let mut errors: Vec<CompileError> = Vec::new();
+        for error in probe.errors.iter() {
+            let never_matches = mismatches.iter()
+                .any(|(message, lhs, rhs)| *message == error.message && !probe.could_match(lhs, rhs));
+            // The same code is checked again where other probed code uses it, with other names
+            let duplicate = errors.iter().any(|e| e.source == error.source
+                && e.span.as_ref().map(|s| (s.line, s.col)) == error.span.as_ref().map(|s| (s.line, s.col)));
+            if never_matches && !duplicate && sources.contains(&error.source) {
+                errors.push(error.clone());
+            }
+        }
+        errors
+    }
+
+    /// Whether `a` and `b` are the same type for some type arguments of the
+    /// type parameters in them, see [`Sema::check_unused_generics`]. `V` can be
+    /// `int32`, but never `Option<&V>`.
+    fn could_match(&self, a: &Type, b: &Type) -> bool {
+        match (a, b) {
+            (Type::Unknown, _) | (_, Type::Unknown) => true,
+            (Type::Param(param), other) | (other, Type::Param(param)) =>
+                matches!(other, Type::Param(p) if p == param) || !self.mentions_param(other, param),
+            (Type::Ref(x), Type::Ref(y)) | (Type::Unique(x), Type::Unique(y)) | (Type::Shared(x), Type::Shared(y))
+            | (Type::Buffer(x), Type::Buffer(y)) | (Type::Slice(x), Type::Slice(y)) => self.could_match(x, y),
+            // A reference to a number is read where a number is needed
+            (Type::Ref(x), other) | (other, Type::Ref(x)) => self.could_match(x, other),
+            (Type::Array(x, n), Type::Array(y, m)) => n == m && self.could_match(x, y),
+            (Type::Tuple(xs), Type::Tuple(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.could_match(x, y)),
+            (Type::Class(x), Type::Class(y)) | (Type::Enum(x), Type::Enum(y)) => x == y
+                || match (self.type_instances.get(x), self.type_instances.get(y)) {
+                    (Some((tx, xs)), Some((ty, ys))) => tx == ty && xs.len() == ys.len()
+                        && xs.iter().zip(ys).all(|(x, y)| self.could_match(x, y)),
+                    _ => false,
+                },
+            _ => a == b,
+        }
+    }
+
+    /// Whether the type parameter `param` appears in `ty`, also inside an
+    /// instance like `Option<&V>`.
+    fn mentions_param(&self, ty: &Type, param: &str) -> bool {
+        match ty {
+            Type::Param(name) => name == param,
+            Type::Ref(inner) | Type::Unique(inner) | Type::Shared(inner) | Type::Buffer(inner)
+            | Type::Slice(inner) | Type::Array(inner, _) | Type::Opaque(inner) => self.mentions_param(inner, param),
+            Type::Tuple(items) => items.iter().any(|item| self.mentions_param(item, param)),
+            Type::Class(name) | Type::Enum(name) => self.type_instances.get(name)
+                .is_some_and(|(_, args)| args.iter().any(|arg| self.mentions_param(arg, param))),
+            Type::Generic { args, .. } => args.iter().any(|arg| self.mentions_param(arg, param)),
+            _ => false,
+        }
     }
 
     /// Runs `check`, and if it stops with an error, records the error and
@@ -2040,8 +2234,9 @@ impl Sema {
                     self.see_buffer(&ty);
                     return ty;
                 }
-                // Inside a generic template the arguments can still be type parameters
-                if args.iter().any(contains_type_param) {
+                // Inside a generic template the arguments can still be type parameters. Checked
+                // on its own, they're types of their own, so `Option<V>` is an instance
+                if args.iter().any(contains_type_param) && !self.probing {
                     return Type::Generic { name: name.clone(), args };
                 }
                 self.instantiate_type(name, args, span)
@@ -2056,6 +2251,10 @@ impl Sema {
             Type::Array(element, len) => Type::Array(Box::new(self.canonicalize_type(element, span)), *len),
             Type::Slice(element) => Type::Slice(Box::new(self.canonicalize_type(element, span))),
             Type::Tuple(items) => Type::Tuple(items.iter().map(|item| self.canonicalize_type(item, span)).collect()),
+            Type::Function { params, ret } => Type::Function {
+                params: params.iter().map(|param| self.canonicalize_type(param, span)).collect(),
+                ret: Box::new(self.canonicalize_type(ret, span)),
+            },
             // The trait of `impl Iterator<T>` stays a name, only its type arguments are types
             Type::Opaque(bound) => Type::Opaque(Box::new(match bound.as_ref() {
                 Type::Generic { name, args } => Type::Generic {
@@ -2175,6 +2374,10 @@ impl Sema {
             }
             Type::Ref(inner) | Type::Unique(inner) | Type::Shared(inner) | Type::Buffer(inner) | Type::Array(inner, _) | Type::Slice(inner) => self.check_type(inner, span),
             Type::Tuple(items) => items.iter().for_each(|item| self.check_type(item, span)),
+            Type::Function { params, ret } => {
+                params.iter().for_each(|param| self.check_type(param, span));
+                self.check_type(ret, span);
+            }
             _ => {}
         }
     }
@@ -2551,8 +2754,11 @@ impl Sema {
     /// before its type arguments are inferred from them. Like for other calls,
     /// an argument for a `&` or slice parameter of `declared` is only borrowed,
     /// the others are taken.
-    fn check_generic_args(&mut self, args: &mut [Expr], declared: &[Type]) {
+    fn check_generic_args(&mut self, args: &mut [Expr], declared: &[Type], deferred: &[bool]) {
         for (i, arg) in args.iter_mut().enumerate() {
+            if deferred[i] {
+                continue;
+            }
             if matches!(declared.get(i), Some(Type::Ref(_) | Type::Slice(_))) {
                 self.check_borrowed(arg, None);
             } else {
@@ -2568,11 +2774,21 @@ impl Sema {
         };
 
         let declared: Vec<Type> = params.iter().filter(|p| p.name != "self").map(|p| p.ty.clone()).collect();
+        // Lambdas need the types of their parameters, so they're checked last, with
+        // the type arguments the other arguments gave
+        let deferred: Vec<bool> = args.iter().enumerate().map(|(i, arg)| self.needs_function_type(arg, declared.get(i))).collect();
         // With explicit type arguments, like `f<Vector<int32>>(x)`, an argument for a
         // parameter `T` is checked as one, so `[1, 2]` there is a Vector
         let named: Vec<&TypeParam> = type_params.iter().filter(|p| !p.is_hidden()).collect();
+        let mut known: HashMap<String, Type> = HashMap::new();
         if !type_args.is_empty() && named.len() == type_args.len() {
+            for (param, arg) in named.iter().zip(type_args) {
+                known.insert(param.name.clone(), self.canonicalize_type(arg, span));
+            }
             for (i, arg) in args.iter_mut().enumerate() {
+                if deferred[i] {
+                    continue;
+                }
                 let explicit = match declared.get(i) {
                     Some(Type::Param(param)) => named.iter().position(|p| p.name == *param).map(|at| type_args[at].clone()),
                     _ => None,
@@ -2591,7 +2807,21 @@ impl Sema {
                 }
             }
         } else {
-            self.check_generic_args(args, &declared);
+            self.check_generic_args(args, &declared, &deferred);
+        }
+        if deferred.contains(&true) {
+            for (i, arg) in args.iter().enumerate() {
+                if !deferred[i] && !is_number_literal(arg) {
+                    if let Some(declared) = declared.get(i) {
+                        self.bind_type_params(declared, &arg.ty, &mut known);
+                    }
+                }
+            }
+            for (i, arg) in args.iter_mut().enumerate().filter(|(i, _)| deferred[*i]) {
+                // `func(&T) -> U` with what's known, like `func(&int32) -> U`. The rest is inferred from the lambda
+                let expected = self.in_template_context(known.clone(), &generic, |sema| sema.canonicalize_type(&declared[i], span));
+                self.check_expr_expecting(arg, &expected);
+            }
         }
         let bindings: Vec<(Type, &Expr)> = params.iter()
             .filter(|p| p.name != "self")
@@ -2600,7 +2830,15 @@ impl Sema {
             .collect();
         let result = return_type.as_ref().zip(expected);
         let subst = self.infer_type_args(name, type_params, type_args, &bindings, result, span);
+        self.instantiate_function(name, &generic, subst, span)
+    }
 
+    /// The instance of the generic function `name`, declared by `generic`, for
+    /// the type arguments `subst`, creating and checking it the first time.
+    fn instantiate_function(&mut self, name: &str, generic: &GenericDecl, subst: HashMap<String, Type>, span: &Span) -> String {
+        let DeclarationKind::Function { type_params, .. } = &generic.decl.kind else {
+            unreachable!("generic functions are function declarations");
+        };
         let instance = instance_name(name, type_params, &subst);
         if self.functions.contains_key(&instance) {
             return instance;
@@ -2608,7 +2846,7 @@ impl Sema {
 
         let mut decl = generic.decl.clone();
         let module = generic.module.clone();
-        self.in_template_context(subst, &generic, |sema| {
+        self.in_template_context(subst, generic, |sema| {
             let DeclarationKind::Function { type_params, params, return_type, mangled, visibility, .. } = &mut decl.kind else {
                 unreachable!("generic functions are function declarations");
             };
@@ -2752,6 +2990,14 @@ impl Sema {
                 for (pattern, actual) in patterns.iter().zip(actuals) {
                     self.bind_type_params(pattern, actual, subst);
                 }
+            }
+            // `func(&T) -> U` against the type of a lambda, like `func(&int32) -> bool`
+            (Type::Function { params: patterns, ret: pattern_ret }, Type::Function { params: actuals, ret: actual_ret })
+                if patterns.len() == actuals.len() => {
+                for (pattern, actual) in patterns.iter().zip(actuals) {
+                    self.bind_type_params(pattern, actual, subst);
+                }
+                self.bind_type_params(pattern_ret, actual_ret, subst);
             }
             _ => {}
         }
@@ -2943,6 +3189,10 @@ impl Sema {
     /// to be checked once they're called. `methods` keeps the generic ones,
     /// which are templates.
     fn register_lazy_methods(&mut self, methods: &mut Vec<Declaration>, lazy: LazyInstance) {
+        // A generic type checked on its own has all its methods checked, see [`Sema::check_unused_generics`]
+        let probed = lazy.template.class.as_ref()
+            .and_then(|instance| self.type_instances.get(instance))
+            .is_some_and(|(template, _)| self.probe_targets.contains(template));
         for method in std::mem::take(methods) {
             let mangled = match &method.kind {
                 DeclarationKind::Function { type_params, mangled: Some(mangled), .. } if type_params.is_empty() => mangled.clone(),
@@ -2952,7 +3202,7 @@ impl Sema {
                 }
             };
             // Codegen calls `equals` itself for `==`, sema never sees that call
-            if self.used_functions.contains_key(&mangled) || function_name(&method) == "equals" {
+            if self.used_functions.contains_key(&mangled) || function_name(&method) == "equals" || probed {
                 self.used_methods.push(mangled.clone());
             }
             self.lazy_methods.insert(mangled, LazyMethod {
@@ -3046,7 +3296,7 @@ impl Sema {
         let constructor_params = constructor_params(name, methods, args.len());
 
         let declared: Vec<Type> = constructor_params.iter().map(|p| p.ty.clone()).collect();
-        self.check_generic_args(args, &declared);
+        self.check_generic_args(args, &declared, &vec![false; args.len()]);
         let bindings: Vec<(Type, &Expr)> = constructor_params.iter().map(|p| p.ty.clone()).zip(args.iter()).collect();
         let self_type = Self::generic_self_type(name, type_params);
         let result = expected.map(|expected| (&self_type, expected));
@@ -3146,6 +3396,10 @@ impl Sema {
             Type::Ref(inner) => inner,
             other => other,
         };
+        // Checked on its own, a type parameter stands for any type meeting its bounds
+        if self.probing && matches!(ty, Type::Param(_)) {
+            return true;
+        }
         // A class with a constructor taking no arguments has a default without an impl
         if trait_name == DEFAULT_TRAIT && self.default_constructor(ty).is_some() {
             return true;
@@ -3182,13 +3436,34 @@ impl Sema {
             StmtKind::Return(expr) => {
                 // At the top level, `return` ends the program with an exit code
                 let cur = self.current_return_type.clone().unwrap_or(Type::INT32);
-                self.check_expr_expecting(expr, &cur);
-                self.coerce(expr, &cur);
-                let ret = expr.ty.clone();
-                if ret != cur {
-                    SemanticError::TypeMismatch { lhs: ret, rhs: cur , span: expr.span.clone(), context: "function return type" }.throw(&self.source);
+                // `return;` gives the empty value `()`, in a function without a value it gives nothing
+                let bare = matches!(&expr.kind, ExprKind::Tuple(values) if values.is_empty());
+                if bare && cur == Type::Void {
+                    expr.ty = Type::Void;
+                    Type::Void
+                } else if cur == Type::Unknown {
+                    // A lambda whose return type isn't known gets it from its first `return`
+                    let ret = if bare {
+                        expr.ty = Type::Void;
+                        Type::Void
+                    } else {
+                        self.check_expr(expr)
+                    };
+                    self.current_return_type = Some(ret.clone());
+                    ret
+                } else {
+                    self.check_expr_expecting(expr, &cur);
+                    // `()` where a `Result<(), E>` is returned becomes `Ok(())`
+                    self.coerce(expr, &cur);
+                    let ret = expr.ty.clone();
+                    if ret != cur && bare {
+                        diagnostic::throw(format!("this function returns '{}', so 'return' needs a value", cur), Some(stmt_span.clone()), &self.source);
+                    }
+                    if ret != cur {
+                        SemanticError::TypeMismatch { lhs: ret, rhs: cur , span: expr.span.clone(), context: "function return type" }.throw(&self.source);
+                    }
+                    ret
                 }
-                ret
             },
             StmtKind::Declaration(decl) => self.check_decl(decl),
             StmtKind::Instantiation { name, typedef, value, mutable } => {
@@ -3233,8 +3508,10 @@ impl Sema {
                 }
                 self.check_type(&ty, &stmt_span);
                 self.scope.insert(name.clone(), (ty.clone(), *mutable));
-                // A new variable, even if an old one with the same name got moved
+                // A new variable, even if an old one with the same name got moved or is a
+                // global the function only borrows
                 self.moved.remove(name.as_str());
+                self.borrowed.remove(name.as_str());
                 *typedef = Some(ty.clone());
                 ty
             }
@@ -3248,6 +3525,7 @@ impl Sema {
                     if name != "_" {
                         self.scope.insert(name.clone(), (ty, *mutable));
                         self.moved.remove(name.as_str());
+                        self.borrowed.remove(name.as_str());
                     }
                 }
                 Type::Void
@@ -3303,11 +3581,14 @@ impl Sema {
     /// Variables declared in it are gone afterwards.
     fn check_block(&mut self, body: &mut Vec<Stmt>) {
         let prev_scope = self.scope.clone();
+        // A variable in the block can hide a global, which is only borrowed again afterwards
+        let prev_borrowed = self.borrowed.clone();
         for stmt in body.iter_mut() {
             self.check_stmt(stmt);
         }
         self.moved.retain(|path| prev_scope.contains_key(path_root(path)));
         self.scope = prev_scope;
+        self.borrowed = prev_borrowed;
     }
 
     /// Checks the arms of a match on a value of type `scrutinee_ty`.
@@ -3352,6 +3633,10 @@ impl Sema {
 
         let Some((_, span)) = result else { return Type::Void };
         if !self.covers_every_case(scrutinee_ty, arms) {
+            let missing = self.missing_cases(scrutinee_ty, arms);
+            if !missing.is_empty() {
+                SemanticError::MissingMatchArms { missing, span: span.clone() }.throw(&self.source);
+            }
             SemanticError::NonExhaustiveMatch { span: span.clone() }.throw(&self.source);
         }
         match result_ty {
@@ -3421,8 +3706,14 @@ impl Sema {
                 };
                 self.pattern_owner = self.owner_of(scrutinee);
                 self.check_match_arms(&scrutinee_ty, arms, None);
-                // The cases without an arm do nothing. Written out, so a function whose
-                // arms all return still needs a `return` after the match for those
+                // Every variant of an enum and both bools need an arm, a case
+                // forgotten there is a mistake
+                let missing = self.missing_cases(&scrutinee_ty, arms);
+                if !missing.is_empty() {
+                    SemanticError::MissingMatchArms { missing, span: expr.span.clone() }.throw(&self.source);
+                }
+                // Numbers and strings have too many cases, the ones without an arm do nothing. Written
+                // out, so a function whose arms all return still needs a `return` after the match for those
                 if !self.covers_every_case(&scrutinee_ty, arms) {
                     let span = arms.last().map(|arm| arm.span.clone()).unwrap_or_else(|| expr.span.clone());
                     arms.push(MatchArm { pattern: Pattern::Wildcard, block: Block { stmts: Vec::new(), value: None }, span });
@@ -3506,9 +3797,11 @@ impl Sema {
     /// Checks a branch of an `if`, which is its own scope, see [`Sema::check_value_block`].
     fn check_branch(&mut self, block: &mut Block, result: Option<&mut Option<Type>>, span: &Span) {
         let prev_scope = self.scope.clone();
+        let prev_borrowed = self.borrowed.clone();
         self.check_value_block(block, result, "branch", span);
         self.moved.retain(|path| prev_scope.contains_key(path_root(path)));
         self.scope = prev_scope;
+        self.borrowed = prev_borrowed;
     }
 
     /// Checks `pattern` against a value of type `ty` and adds its names to the
@@ -3666,7 +3959,7 @@ impl Sema {
                 };
                 // The binding is the matched value itself, it can only change if that may
                 match self.pattern_owner.clone() {
-                    Owner::Borrowed => diagnostic::throw(
+                    Owner::Borrowed { mutable: false } => diagnostic::throw(
                         format!("'{}' can't be `mut`, the matched value is only borrowed", name),
                         Some(span.clone()), &self.source),
                     Owner::Variable(root) if !self.scope.get(&root).is_some_and(|(_, mutable)| *mutable) => diagnostic::throw(
@@ -3818,6 +4111,78 @@ impl Sema {
         self.patterns_cover(scrutinee_ty, &patterns)
     }
 
+    /// The cases of an enum or bool `scrutinee_ty` that `arms` don't handle, as
+    /// written in code, like `Kind::C`, or `Kind::A(..)` if only some of its
+    /// payloads are. Empty if all are, or if the type has too many cases to name.
+    fn missing_cases(&self, scrutinee_ty: &Type, arms: &[MatchArm]) -> Vec<String> {
+        let rows: Vec<Vec<Option<&Pattern>>> = arms.iter().map(|arm| vec![Some(&arm.pattern)]).collect();
+        match scrutinee_ty {
+            Type::Enum(name) => {
+                let Some(variants) = self.enums.get(name) else { return Vec::new() };
+                // An instance like `Option<int32>` is written by its generic enum, and
+                // the variants of `Option` and `Result` without it, like `None`
+                let template = self.type_instances.get(name).map_or(name.as_str(), |(template, _)| template.as_str());
+                let prefix = match template {
+                    t if t.ends_with("Option") || t.ends_with("Result") => String::new(),
+                    t => format!("{}::", self.written_name(t)),
+                };
+                variants.iter()
+                    .filter(|(variant, _, payload_ty)| !self.covers_variant(scrutinee_ty, variant, payload_ty, &[], &rows))
+                    .map(|(variant, _, payload_ty)| match payload_ty {
+                        Type::Void => format!("{}{}", prefix, variant),
+                        _ => format!("{}{}(..)", prefix, variant),
+                    })
+                    .collect()
+            }
+            // `true` is missing if the arms with an arm `false` added still don't cover both
+            Type::Bool => [true, false].into_iter()
+                .filter(|&b| {
+                    let other = Pattern::Literal(Expr::new(ExprKind::Boolean(!b), Span { line: 0, col: 0, len: 0 }));
+                    let patterns: Vec<&Pattern> = arms.iter().map(|arm| &arm.pattern).chain([&other]).collect();
+                    !self.patterns_cover(&Type::Bool, &patterns)
+                })
+                .map(|b| b.to_string())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the rows whose first pattern can match the variant `variant` of
+    /// the enum `enum_ty`, with a payload of type `payload_ty`, cover every
+    /// payload and every value of the types `rest` after it. See [`Sema::rows_cover`].
+    fn covers_variant<'p>(&self, enum_ty: &Type, variant: &str, payload_ty: &Type, rest: &[Type], rows: &[Vec<Option<&'p Pattern>>]) -> bool {
+        // `A | B` at the front is a row for each alternative
+        let expanded: Vec<Vec<Option<&'p Pattern>>> = rows.iter().flat_map(|row| match row.first() {
+            Some(Some(Pattern::Or(alternatives))) => alternatives.iter().map(|alternative| {
+                let mut expanded = vec![Some(alternative)];
+                expanded.extend(row[1..].iter().cloned());
+                expanded
+            }).collect::<Vec<_>>(),
+            _ => vec![row.clone()],
+        }).collect();
+        let has_payload = *payload_ty != Type::Void;
+        let mut types = Vec::new();
+        if has_payload {
+            types.push(payload_ty.clone());
+        }
+        types.extend(rest.iter().cloned());
+        let rows: Vec<Vec<Option<&Pattern>>> = expanded.iter().filter_map(|row| {
+            // `None` stands for the payload of a row matching anything, or written without one
+            let payload = match row[0].filter(|pattern| !self.irrefutable(pattern, enum_ty)) {
+                None => None,
+                Some(Pattern::EnumVariant { variant: v, payload, .. }) if v == variant => payload.as_deref(),
+                Some(_) => return None,
+            };
+            let mut specialized = Vec::new();
+            if has_payload {
+                specialized.push(payload);
+            }
+            specialized.extend(row[1..].to_vec());
+            Some(specialized)
+        }).collect();
+        self.rows_cover(&types, &rows)
+    }
+
     /// Whether `patterns` together match every value of type `ty`, also
     /// looking into payloads: `Some(Ok(x))`, `Some(Err(e))` and `None` match
     /// every `Option<Result<T, E>>`.
@@ -3855,29 +4220,7 @@ impl Sema {
         match first {
             Type::Enum(name) => {
                 let Some(variants) = self.enums.get(name) else { return false };
-                variants.iter().all(|(variant, _, payload_ty)| {
-                    let has_payload = *payload_ty != Type::Void;
-                    let mut types = Vec::new();
-                    if has_payload {
-                        types.push(payload_ty.clone());
-                    }
-                    types.extend(rest.iter().cloned());
-                    let rows: Vec<Vec<Option<&Pattern>>> = rows.iter().filter_map(|row| {
-                        // `None` stands for the payload of a row matching anything, or written without one
-                        let payload = match head(row) {
-                            None => None,
-                            Some(Pattern::EnumVariant { variant: v, payload, .. }) if v == variant => payload.as_deref(),
-                            Some(_) => return None,
-                        };
-                        let mut specialized = Vec::new();
-                        if has_payload {
-                            specialized.push(payload);
-                        }
-                        specialized.extend(tail(row));
-                        Some(specialized)
-                    }).collect();
-                    self.rows_cover(&types, &rows)
-                })
+                variants.iter().all(|(variant, _, payload_ty)| self.covers_variant(first, variant, payload_ty, rest, rows))
             }
             Type::Bool => [true, false].iter().all(|b| {
                 let rows: Vec<Vec<Option<&Pattern>>> = rows.iter().filter(|row| match head(row) {
@@ -3944,6 +4287,19 @@ impl Sema {
         let expected = self.expected_type.take();
         let borrowing = std::mem::take(&mut self.borrowing);
         let field_object = std::mem::take(&mut self.field_object);
+
+        // A function's name used as a value, like `double` in `nums.map(double)`
+        self.function_as_value(expr, expected.as_ref());
+        if matches!(expr.kind, ExprKind::Lambda { .. }) {
+            let ty = self.check_lambda(expr, expected.as_ref());
+            expr.ty = ty.clone();
+            return ty;
+        }
+        if self.is_value_call(expr) {
+            let ty = self.check_value_call(expr);
+            expr.ty = ty.clone();
+            return ty;
+        }
 
         if let Some(builtin) = self.heap_call(expr) {
             let ty = self.check_heap_call(builtin, expr, expected.as_ref());
@@ -4299,6 +4655,7 @@ impl Sema {
                             identifier: name.clone(),
                             span: span.clone(),
                         }.throw(&self.source));
+                    self.check_not_captured(name, &span);
                     if !mutable {
                         SemanticError::AssignOnImmutable {
                             var: name.clone(),
@@ -4314,6 +4671,7 @@ impl Sema {
                             identifier: name.to_string(),
                             span: span.clone(),
                         }.throw(&self.source));
+                    self.check_not_captured(name, &span);
                     if !mutable {
                         SemanticError::AssignOnImmutable {
                             var: name.to_string(),
@@ -4578,6 +4936,14 @@ impl Sema {
                 self.check_condition(inner, "'!' operand");
                 Type::Bool
             }
+            // The limits of an integer type, like `int32::MAX`, stay as they are for codegen
+            ExprKind::ColonAccess { name, type_args, tag } if type_args.is_empty() && Type::int_named(name).is_some() => {
+                let ty = Type::int_named(name).expect("checked by the guard");
+                if ty.int_limit(tag).is_none() {
+                    diagnostic::throw(format!("'{}' has no constant '{}', only 'MAX' and 'MIN'", name, tag), Some(span.clone()), &self.source);
+                }
+                ty
+            }
             ExprKind::ColonAccess { name, type_args, tag } => {
                 // A generic enum's instance comes from the type arguments or the expected
                 // type, like `Option<int32>` in `let x: Option<int32> = Option::None;`
@@ -4760,6 +5126,7 @@ impl Sema {
                     // `a.b.change()` changes the variable `a`. A temporary receiver like
                     // the result of a call has no variable, changing it is fine
                     if let Some(variable) = receiver.as_deref().and_then(root_variable) {
+                        self.check_not_captured(variable, &span);
                         if self.scope.get(variable).is_some_and(|(_, mutable)| !mutable) {
                             SemanticError::MutatingCallOnImmutable {
                                 method: name.clone(),
@@ -4917,10 +5284,14 @@ impl Sema {
                 if matches!(inner_ty, Type::Array(..)) {
                     SemanticError::CannotPrintArray { span: span.clone() }.throw(&self.source);
                 }
+                if matches!(without_refs(&inner_ty), Type::Function { .. }) {
+                    diagnostic::throw("a function can't be printed, call it and print what it gives", Some(span.clone()), &self.source);
+                }
                 Type::Void
             }
             ExprKind::EnumInit { .. } => self.check_struct_init(expr, expected.as_ref()),
-            ExprKind::StructInit { .. } => self.check_struct_init(expr, expected.as_ref())
+            ExprKind::StructInit { .. } => self.check_struct_init(expr, expected.as_ref()),
+            ExprKind::Lambda { .. } => unreachable!("lambdas are checked before, see `check_lambda`"),
         };
         if let Some(kind) = string_operation {
             expr.kind = kind;
@@ -5435,6 +5806,266 @@ impl Sema {
         false
     }
 
+    // --- Lambdas and function values ---
+
+    /// Turns `expr`, a function's name used as a value like `double` in
+    /// `nums.map(double)`, into the lambda calling it, `(a) => double(a)`. Its
+    /// parameters get the types `expected` gives if it's a function type, so a
+    /// function taking an `int32` works where a `func(&int32)` is expected.
+    /// Does nothing for anything else, like a variable.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it's a generic function.
+    fn function_as_value(&mut self, expr: &mut Expr, expected: Option<&Type>) {
+        let ExprKind::Identifier(name) = &expr.kind else { return };
+        if self.scope.contains_key(name) {
+            return;
+        }
+        let own = self.functions.get(name.as_str()).is_some_and(|f| f.3 == self.module)
+            || self.generic_functions.get(name.as_str()).is_some_and(|g| g.module == self.module);
+        let resolved = if own { name.clone() } else { self.aliases.get(name.as_str()).cloned().unwrap_or_else(|| name.clone()) };
+        if self.generic_functions.contains_key(&resolved) {
+            diagnostic::throw(
+                format!("the generic function '{}' can't be used as a value yet, pass a lambda calling it", self.written_name(name)),
+                Some(expr.span.clone()), &self.source);
+        }
+        let Some((defs, ..)) = self.functions.get(&resolved) else { return };
+        // A method needs its object
+        if defs.first().is_some_and(|p| p.name == "self") {
+            return;
+        }
+        let declared: Vec<Type> = defs.iter().map(|p| p.ty.clone()).collect();
+        let param_types = match expected {
+            Some(Type::Function { params, .. }) if params.len() == declared.len() && params.iter().all(is_concrete) => params.clone(),
+            _ => declared,
+        };
+        let span = expr.span.clone();
+        let params: Vec<LambdaParam> = param_types.into_iter().enumerate()
+            .map(|(i, ty)| LambdaParam { name: format!("{}{}", FUNCTION_ARG, i), ty: Some(ty), span: span.clone() })
+            .collect();
+        let args = params.iter().map(|p| Expr::new(ExprKind::Identifier(p.name.clone()), span.clone())).collect();
+        let call = Expr::new(ExprKind::FunctionCall { name: name.clone(), type_args: vec![], params: args, receiver: None, mangled: None }, span);
+        expr.kind = ExprKind::Lambda { params, body: Block::of_value(call), captures: Vec::new() };
+    }
+
+    /// Whether `arg`, for a parameter of type `declared`, needs to know the
+    /// function type it's for to be checked: a lambda or a function's name
+    /// for a function type.
+    fn needs_function_type(&self, arg: &Expr, declared: Option<&Type>) -> bool {
+        if !matches!(declared, Some(Type::Function { .. })) {
+            return false;
+        }
+        match &arg.kind {
+            ExprKind::Lambda { .. } => true,
+            ExprKind::Identifier(name) => !self.scope.contains_key(name),
+            _ => false,
+        }
+    }
+
+    /// Whether `expr` calls a function value: `f(x)` with a variable or
+    /// parameter `f: func(int32)`, or `self.on_done()` with a field `on_done`
+    /// holding one, if there's no method of that name.
+    fn is_value_call(&mut self, expr: &Expr) -> bool {
+        let ExprKind::FunctionCall { name, receiver, type_args, mangled: None, .. } = &expr.kind else { return false };
+        if !type_args.is_empty() {
+            return false;
+        }
+        let holds_function = |fields: &Vec<Field>| fields.iter().any(|f| f.name == *name && matches!(f.ty, Type::Function { .. }));
+        match receiver {
+            None => self.scope.get(name).is_some_and(|(ty, _)| matches!(without_refs(ty), Type::Function { .. })),
+            Some(recv) => {
+                // Only classes with such a field are worth a closer look
+                if !self.classes.values().any(holds_function) {
+                    return false;
+                }
+                let Type::Class(class) = peel(self.probe_type(recv)) else { return false };
+                self.classes.get(&class).is_some_and(holds_function) && !self.has_method(recv, name, &expr.span)
+            }
+        }
+    }
+
+    /// Checks the call `expr` of a function value, see [`Sema::is_value_call`].
+    /// It becomes a call of [`CALL_VALUE`] with the function value as receiver.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the number or types of the arguments are wrong.
+    fn check_value_call(&mut self, expr: &mut Expr) -> Type {
+        let span = expr.span.clone();
+        let ExprKind::FunctionCall { name, params, receiver, mangled, .. } = &mut expr.kind else { unreachable!() };
+        let mut callee = match receiver.take() {
+            Some(object) => Expr::new(ExprKind::FieldAccess { object, field: name.clone() }, span.clone()),
+            None => Expr::new(ExprKind::Identifier(name.clone()), span.clone()),
+        };
+        let callee_ty = self.check_borrowed(&mut callee, None);
+        let Type::Function { params: param_types, ret } = without_refs(&callee_ty).clone() else {
+            unreachable!("`is_value_call` checked it's a function value")
+        };
+        if params.len() != param_types.len() {
+            diagnostic::throw(format!("'{}' takes {} arguments, but got {}", name, param_types.len(), params.len()), Some(span), &self.source);
+        }
+        for (arg, ty) in params.iter_mut().zip(&param_types) {
+            if matches!(ty, Type::Ref(_) | Type::Slice(_)) {
+                self.check_borrowed(arg, Some(ty));
+            } else {
+                self.check_expr_expecting(arg, ty);
+            }
+            if let Type::Slice(element) = ty {
+                if self.slices_into(&arg.ty, element) {
+                    let arg_span = arg.span.clone();
+                    let value = std::mem::replace(arg, Expr::new(ExprKind::Boolean(false), arg_span.clone()));
+                    *arg = Expr { kind: ExprKind::SliceOf(Box::new(value)), span: arg_span, ty: ty.clone() };
+                }
+            }
+            self.coerce(arg, ty);
+            let fits = arg.ty == *ty || matches!(ty, Type::Ref(inner) if **inner == arg.ty);
+            if !fits {
+                SemanticError::TypeMismatch { lhs: arg.ty.clone(), rhs: ty.clone(), span: arg.span.clone(), context: "argument" }
+                    .throw(&self.source);
+            }
+        }
+        *receiver = Some(Box::new(callee));
+        *mangled = Some(CALL_VALUE.to_string());
+        *ret
+    }
+
+    /// Checks the lambda `expr` and gives its type, a [`Type::Function`].
+    ///
+    /// Parameters without a type get the one of `expected`, a function type
+    /// like the parameter of `map`. The return type is `expected`'s too, or
+    /// else what the body gives. The body sees the variables around the
+    /// lambda, but can't change or move them: the lambda gets copies of the
+    /// ones it uses, its captures, when it's made. Its value becomes a `return`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a parameter's type is unknown, the body has an error, or it
+    /// uses `self` or a slice from around it.
+    fn check_lambda(&mut self, expr: &mut Expr, expected: Option<&Type>) -> Type {
+        let span = expr.span.clone();
+        let ExprKind::Lambda { params, body, captures } = &mut expr.kind else { unreachable!() };
+        let (expected_params, expected_ret) = match expected {
+            Some(Type::Function { params, ret }) => (Some(params.clone()), Some((**ret).clone()).filter(is_concrete)),
+            _ => (None, None),
+        };
+        if let Some(expected_params) = &expected_params {
+            if expected_params.len() != params.len() {
+                let wanted = written_type(&crate::analysis::show_type(expected.unwrap()));
+                diagnostic::throw(format!("this lambda takes {} parameters, but a '{}' is expected here", params.len(), wanted), Some(span), &self.source);
+            }
+        }
+        let mut param_types = Vec::new();
+        for (i, param) in params.iter_mut().enumerate() {
+            let ty = match &param.ty {
+                // A function used as a value, its types are resolved already
+                Some(ty) if param.name.starts_with(FUNCTION_ARG) => ty.clone(),
+                Some(ty) => {
+                    let ty = self.canonicalize_type(ty, &param.span);
+                    self.check_type(&ty, &param.span);
+                    ty
+                }
+                None => match expected_params.as_ref().map(|types| &types[i]) {
+                    Some(ty) if is_concrete(ty) => ty.clone(),
+                    _ => diagnostic::throw(
+                        format!("can't tell the type of '{}', write it like `({}: int32) => ...`", param.name, param.name),
+                        Some(param.span.clone()), &self.source),
+                },
+            };
+            param.ty = Some(ty.clone());
+            param_types.push(ty);
+        }
+
+        // The variables around the lambda can only be read, it gets copies of them. A `&T`
+        // gives a copy of the `T`. Like for a function and its globals, the ones it uses
+        // are collected in `used_globals`
+        let outer = self.scope.clone();
+        let inner = outer.iter().map(|(name, (ty, _))| (name.clone(), (captured_type(ty), false))).collect();
+        let prev_scope = std::mem::replace(&mut self.scope, inner);
+        let prev_globals = std::mem::replace(&mut self.globals, outer.keys().cloned().collect());
+        let prev_used = std::mem::take(self.used_globals.get_mut());
+        let prev_moved = self.moved.clone();
+        let prev_borrowed = std::mem::replace(&mut self.borrowed, outer.keys().cloned().collect());
+        let prev_roots = std::mem::take(&mut self.binding_roots);
+        let prev_loops = std::mem::take(&mut self.loop_depth);
+        // `Unknown` until the first `return` or the value says it
+        let prev_return = std::mem::replace(&mut self.current_return_type, Some(expected_ret.unwrap_or(Type::Unknown)));
+        let prev_in_lambda = std::mem::replace(&mut self.in_lambda, true);
+        for (param, ty) in params.iter().zip(&param_types) {
+            self.scope.insert(param.name.clone(), (ty.clone(), false));
+            self.moved.retain(|path| path_root(path) != param.name);
+            self.borrowed.remove(&param.name);
+        }
+
+        self.check_stmts(&mut body.stmts);
+        let known_ret = self.current_return_type.clone().filter(|ret| *ret != Type::Unknown);
+        let ret = match body.value.take() {
+            Some(mut value) => {
+                let ret = match known_ret {
+                    None => {
+                        self.check_expr(&mut value);
+                        // A lambda doesn't give references, an element it gives is a copy
+                        copy_out_of_reference(&mut value);
+                        value.ty.clone()
+                    }
+                    Some(Type::Void) => {
+                        self.check_expr(&mut value);
+                        Type::Void
+                    }
+                    Some(ret) => {
+                        self.check_expr_expecting(&mut value, &ret);
+                        self.coerce(&mut value, &ret);
+                        if value.ty != ret {
+                            SemanticError::TypeMismatch { lhs: value.ty.clone(), rhs: ret.clone(), span: value.span.clone(), context: "lambda return type" }
+                                .throw(&self.source);
+                        }
+                        ret
+                    }
+                };
+                let value_span = value.span.clone();
+                let kind = if ret == Type::Void { StmtKind::Expression(*value) } else { StmtKind::Return(*value) };
+                body.stmts.push(Stmt::new(kind, value_span, Type::Unknown));
+                ret
+            }
+            None => {
+                let ret = known_ret.unwrap_or(Type::Void);
+                if ret != Type::Void && !returns_always(&body.stmts) {
+                    diagnostic::throw(
+                        format!("this lambda can reach its end without giving a '{}', it needs a `return` there",
+                            written_type(&crate::analysis::show_type(&ret))),
+                        Some(span.clone()), &self.source);
+                }
+                ret
+            }
+        };
+
+        let used = std::mem::replace(self.used_globals.get_mut(), prev_used);
+        self.scope = prev_scope;
+        self.globals = prev_globals;
+        self.moved = prev_moved;
+        self.borrowed = prev_borrowed;
+        self.binding_roots = prev_roots;
+        self.loop_depth = prev_loops;
+        self.current_return_type = prev_return;
+        self.in_lambda = prev_in_lambda;
+
+        let mut names: Vec<String> = used.into_iter().collect();
+        names.sort();
+        for name in names {
+            let Some((ty, _)) = outer.get(&name) else { continue };
+            if name == "self" {
+                diagnostic::throw("lambdas can't use 'self' yet, put what they need into a variable first", Some(span.clone()), &self.source);
+            }
+            if matches!(captured_type(ty), Type::Slice(_)) {
+                diagnostic::throw(format!("a lambda can't keep the slice '{}', pass it as a parameter instead", name), Some(span.clone()), &self.source);
+            }
+            // Making the lambda reads it, to copy it
+            self.use_variable_field(&name, &span);
+            captures.push((name, ty.clone()));
+        }
+        Type::Function { params: param_types, ret: Box::new(ret) }
+    }
+
     /// Checks a brace initializer or enum variant construction and lowers it to
     /// a constructor call. `expected` helps inferring the type arguments of a
     /// generic class or enum.
@@ -5733,9 +6364,16 @@ impl Sema {
                 });
 
                 let prev_scope = self.scope.clone();
+                // The variables around the function are the top-level ones, globals it can use.
+                // It only borrows them, since it can run any number of times, and those the
+                // top-level code moved out before are gone in it too
+                let prev_globals = std::mem::replace(&mut self.globals, prev_scope.keys().cloned().collect());
+                let prev_used_globals = std::mem::take(self.used_globals.get_mut());
+                let prev_moved = self.moved.clone();
                 // The function's parameters start out owning their values, `self` only borrows its
-                let prev_moved = std::mem::take(&mut self.moved);
-                let prev_borrowed = std::mem::replace(&mut self.borrowed, HashSet::from(["self".to_string()]));
+                let mut borrowed = self.globals.clone();
+                borrowed.insert("self".to_string());
+                let prev_borrowed = std::mem::replace(&mut self.borrowed, borrowed);
                 let prev_roots = std::mem::take(&mut self.binding_roots);
                 if let Some(cls) = self.current_class.clone() {
                     // A constructor builds its object, so it may change it. Methods
@@ -5747,6 +6385,11 @@ impl Sema {
                 }
                 for p in params.iter() {
                     self.scope.insert(p.name.clone(), (p.ty.clone(), p.mutable));
+                    // A parameter hides the global with its name
+                    self.moved.retain(|path| path_root(path) != p.name);
+                    if p.name != "self" {
+                        self.borrowed.remove(&p.name);
+                    }
                 }
                 // Loops around the declaration don't continue into the function
                 let prev_loops = std::mem::take(&mut self.loop_depth);
@@ -5784,6 +6427,7 @@ impl Sema {
                         self.scope = prev_scope;
                         self.moved = prev_moved;
                         self.borrowed = prev_borrowed;
+                        self.globals = prev_globals;
                         self.binding_roots = prev_roots;
                         self.current_return_type = None;
                         diagnostic::throw(
@@ -5798,6 +6442,11 @@ impl Sema {
                 self.scope = prev_scope;
                 self.moved = prev_moved;
                 self.borrowed = prev_borrowed;
+                self.globals = prev_globals;
+                // The top-level code can't move out the globals the function uses anymore
+                let used = std::mem::replace(self.used_globals.get_mut(), prev_used_globals);
+                self.borrowed.extend(used.iter().cloned());
+                self.used_globals.get_mut().extend(used);
                 self.binding_roots = prev_roots;
                 self.current_return_type = None;
 
@@ -6116,6 +6765,7 @@ fn contains_type_param(ty: &Type) -> bool {
         Type::Param(_) => true,
         Type::Ref(inner) | Type::Unique(inner) | Type::Shared(inner) | Type::Buffer(inner) | Type::Array(inner, _) => contains_type_param(inner),
         Type::Generic { args, .. } => args.iter().any(contains_type_param),
+        Type::Function { params, ret } => params.iter().any(contains_type_param) || contains_type_param(ret),
         _ => false,
     }
 }
@@ -6193,6 +6843,52 @@ pub const CLONE: &str = "builtin.clone";
 
 /// The mangled name of the built-in `s.len()` of a slice `&[T]`.
 pub const SLICE_LEN: &str = "builtin.slice_len";
+
+/// The mangled name of a call of a function value, like `f(x)` with
+/// `f: func(int32) -> int32`. The receiver is the function value.
+pub const CALL_VALUE: &str = "builtin.call_value";
+
+/// Start of the parameter names of the lambda a function used as a value
+/// becomes, like `arg$0`. No variable can be named like that.
+const FUNCTION_ARG: &str = "arg$";
+
+/// Whether `ty` is fully known: no type parameter waiting to be inferred.
+fn is_concrete(ty: &Type) -> bool {
+    *ty != Type::Unknown && !contains_type_param(ty)
+}
+
+/// The type of a lambda's copy of a variable of type `ty`: the value
+/// itself, also for a reference to it.
+fn captured_type(ty: &Type) -> Type {
+    match ty {
+        Type::Ref(inner) => captured_type(inner),
+        other => other.clone(),
+    }
+}
+
+/// Makes `value`, if it's a reference, a copy of what it points to: the
+/// number itself, or a `.clone()` of anything else.
+fn copy_out_of_reference(value: &mut Expr) {
+    let Type::Ref(inner) = &value.ty else { return };
+    let inner = (**inner).clone();
+    if inner.is_number() || matches!(inner, Type::Bool | Type::Char) {
+        read_through(value);
+        return;
+    }
+    let span = value.span.clone();
+    let reference = std::mem::replace(value, Expr::new(ExprKind::Boolean(false), span.clone()));
+    *value = Expr {
+        kind: ExprKind::FunctionCall {
+            name: "clone".to_string(),
+            type_args: vec![],
+            params: vec![],
+            receiver: Some(Box::new(reference)),
+            mangled: Some(CLONE.to_string()),
+        },
+        span,
+        ty: inner,
+    };
+}
 
 /// The mangled name of the built-in `a.get()` of a `Shared` or `Unique`.
 pub const GET: &str = "builtin.get";

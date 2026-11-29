@@ -56,6 +56,11 @@ pub enum Type {
     /// returns a type of its own that implements the trait, like `Iterator<T>`
     /// as [`Type::Class`] or [`Type::Generic`]. Never the type of a value.
     Opaque(Box<Type>),
+    /// `func(T, U) -> R`: a function value, a named function or a lambda,
+    /// called like a function. Holds the code and what a lambda captured,
+    /// which any number of copies share like a `Shared`. `ret` is
+    /// [`Type::Void`] if it gives nothing.
+    Function { params: Vec<Type>, ret: Box<Type> },
 }
 
 impl Display for Type {
@@ -93,6 +98,13 @@ impl Display for Type {
                 Type::Class(name) => write!(f, "impl {}", name),
                 other => write!(f, "impl {}", other),
             },
+            Type::Function { params, ret } => {
+                let params: Vec<String> = params.iter().map(|t| t.to_string()).collect();
+                match ret.as_ref() {
+                    Type::Void => write!(f, "func({})", params.join(", ")),
+                    ret => write!(f, "func({}) -> {}", params.join(", "), ret),
+                }
+            }
         }
     }
 }
@@ -143,6 +155,33 @@ impl<'ctx> Type {
         }
     }
 
+    /// The integer type written `name` in code, like `int32` or `uint8`.
+    pub fn int_named(name: &str) -> Option<Type> {
+        let (signed, bits) = match name.strip_prefix('u') {
+            Some(rest) => (false, rest.strip_prefix("int")?),
+            None => (true, name.strip_prefix("int")?),
+        };
+        match bits.parse::<u32>().ok()? {
+            bits @ (8 | 16 | 32 | 64) => Some(Type::Int { bits, signed }),
+            _ => None,
+        }
+    }
+
+    /// The constant `name` of this integer type, `MAX` or `MIN`, like
+    /// `int32::MAX`. Given as its bits, so `uint64::MAX` fits too: `-1` of
+    /// an `int64` is `u64::MAX`. `None` for other names or types.
+    pub fn int_limit(&self, name: &str) -> Option<u64> {
+        let Type::Int { bits, signed } = self else { return None };
+        let value: i128 = match (name, signed) {
+            ("MAX", true) => (1i128 << (bits - 1)) - 1,
+            ("MAX", false) => (1i128 << bits) - 1,
+            ("MIN", true) => -(1i128 << (bits - 1)),
+            ("MIN", false) => 0,
+            _ => return None,
+        };
+        Some(value as u64)
+    }
+
     /// Whether this is an integer or float type.
     pub fn is_number(&self) -> bool {
         matches!(self, Type::Int { .. } | Type::Float { .. })
@@ -190,6 +229,7 @@ impl<'ctx> Type {
                 let fields: Vec<BasicTypeEnum> = items.iter().map(|t| t.to_llvm(ctx)).collect();
                 ctx.context.struct_type(&fields, false).into()
             }
+            Type::Function { .. } => ctx.function_value_type().into(),
         }
     }
 
@@ -211,7 +251,7 @@ impl<'ctx> Type {
             Type::Generic { name, .. } => panic!("generic type '{}' reached codegen — sema did not instantiate it", name),
             Type::Opaque(_) => panic!("'{}' reached codegen — only trait methods return it", self),
             Type::Ref(_) | Type::Unique(_) | Type::Shared(_) | Type::Buffer(_) | Type::Handle(_) => ctx.context.ptr_type(AddressSpace::default()).fn_type(param_types, false),
-            Type::Array(..) | Type::Slice(_) | Type::Tuple(_) => self.to_llvm(ctx).fn_type(param_types, false),
+            Type::Array(..) | Type::Slice(_) | Type::Tuple(_) | Type::Function { .. } => self.to_llvm(ctx).fn_type(param_types, false),
         }
     }
 

@@ -31,8 +31,9 @@ pub class Expression {
         let int = val ? 1 : 0;
         return ctx.context.bool_type().const_int(int as uint64, false);
       },
-      ExprKind::IntLiteral(val) => {
-        return ctx.context.i32_type().const_int(val as uint64, false);
+      ExprKind::IntLiteral(val) => match self.ty {
+        Type::Int(bits, _) => return ctx.context.int_type(bits).const_int(val as uint64, true)
+        _ => return None
       },
 
       ExprKind::BinaryExpr(lhs, op, rhs) => {
@@ -86,6 +87,9 @@ pub class Expression {
         return ctx.load_variable(name) ?? return None;
       },
 
+      ExprKind::MethodCall(obj, function, args) => {
+      }
+
       ExprKind::Error => return None,
     }
     return None;
@@ -106,9 +110,46 @@ pub class Expression {
         let no = ctx.builder.build_const_str_ptr("false", "false");
         args.push(LLVMBuildSelect(ctx.builder, value, yes, no, "bool_text"));
       },
-      Type::Int32 => args.push(value)
-      _ => panic("internal error: can't print '" + self.ty.to_string() + "', sema should have caught it")
+      Type::Int(bits, signed) => args.push(bits < 32 
+        ? ctx.builder.build_int_extend(value, ctx.context.int_type(32), signed, "widened")
+        : value
+      )
+      _ => panic("internal error: can't print '" + ty.to_string() + "', sema should have caught it")
     }
+  }
+
+  pub func eval_const(&self) -> Result<int64, SemanticError> {
+    match self.kind {
+      ExprKind::IntLiteral(n) => n
+      ExprKind::BinaryExpr(lhs, op, rhs) => {
+        let l = lhs.eval_const() ?? return Err(SemanticError::ConstantExpected(lhs.kind.to_string(), lhs.span));
+        let r = rhs.eval_const() ?? return Err(SemanticError::ConstantExpected(rhs.kind.to_string(), rhs.span));
+        match op {
+          BinaryOp::Add => {
+            if (r > 0 && l > int64::MAX - r) || (r < 0 && l < int64::MIN - r)
+              return Err(self.overflow());
+            return l + r;
+          }
+          BinaryOp::Sub => {
+            if (r > 0 && l < int64::MIN + r) || (r < 0 && l > int64::MAX + r)
+              return Err(self.overflow());
+            return l - r;
+          }
+          BinaryOp::Mul => {
+            let product = l * r;
+            if l != 0 && (product / l != r || (l == -1 && r == int64::MIN))
+              return Err(self.overflow());
+            return product;
+          }
+          _ => return Err(self.overflow())
+        }
+      }
+      _ => return Err(SemanticError::ConstantExpected(self.kind.to_string(), self.span))
+    }
+  }
+
+  func overflow(&self) -> SemanticError {
+    return SemanticError::IntegerOverflow(self.kind.to_string(), type::Type::Int(64, true), self.span);
   }
 }
 
@@ -140,6 +181,11 @@ pub enum ExprKind {
   }
 
   Identifier => String,
+  MethodCall => {
+    receiver: Unique<Expression>,
+    method: Token,
+    args: Vector<Expression>
+  },
 
   Error,
 }
@@ -157,8 +203,8 @@ impl Print for ExprKind {
         string += "]";
         return string;
       }
-      ExprKind::Boolean => "boolean"
-      ExprKind::IntLiteral => "int literal"
+      ExprKind::Boolean(val) => val.to_string()
+      ExprKind::IntLiteral(val) => val.to_string()
 
       ExprKind::BinaryExpr(lhs, op, rhs) => lhs.kind.to_string() + " " + op.to_string() + " " + rhs.kind.to_string()
       ExprKind::UnaryExpr(op, expr) => op.to_string() + expr.kind.to_string()
@@ -166,6 +212,7 @@ impl Print for ExprKind {
       ExprKind::If(condition, if_then, if_else) => ""
 
       ExprKind::Identifier(id) => id
+      ExprKind::MethodCall(obj, function, args) => obj.kind.to_string() + "." + function.kind.to_string() 
 
       ExprKind::Error => "ERROR"
     }

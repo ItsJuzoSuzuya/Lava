@@ -292,7 +292,7 @@ let x = match o {
   Option::Some(v) => v,
 };
 --- error
-a match giving a value has to handle every case
+has to handle every case
 
 === number match needs a wildcard
 let x = match 3 {
@@ -621,3 +621,65 @@ let o: Option<int32> = Some(1);
 match o { Some(mut n) => print(n), None => print(0) }
 --- error
 can't be `mut`, 'o' isn't
+
+=== a match statement on an enum names the cases without an arm
+import std::option::{Option};
+enum Kind { A, B, C; }
+func f(k: Kind, o: Option<int32>) {
+  match o {
+    Some(x) => print(x),
+  }
+}
+--- error
+a match has to handle every case, 'None' is missing, add arms for it or a '_' arm
+
+=== a match statement on a number or string needs no '_' arm
+match 3 {
+  1 => print(1),
+}
+match "run" {
+  "build" => print(2),
+}
+--- output
+
+=== the bindings of a match through a mut reference may be changed
+class Item {
+  pub n: int32 = n;
+  Constructor(n: int32);
+  pub func bump(mut &self) { self.n += 1; }
+}
+enum Kind { One => Item, }
+class Holder {
+  pub kind: Kind = kind;
+  Constructor(kind: Kind);
+}
+func bump_all(mut h: &Holder) {
+  match h.kind {
+    Kind::One(item) => item.bump(),
+  }
+}
+mut h = Holder(Kind::One(Item(1)));
+bump_all(&h);
+bump_all(&h);
+match h.kind { Kind::One(item) => print(item.n), }
+--- output
+3
+
+=== the bindings of a match through a reference can only be read
+class Item {
+  pub n: int32 = n;
+  Constructor(n: int32);
+  pub func bump(mut &self) { self.n += 1; }
+}
+enum Kind { One => Item, }
+class Holder {
+  pub kind: Kind = kind;
+  Constructor(kind: Kind);
+}
+func bump_all(h: &Holder) {
+  match h.kind {
+    Kind::One(item) => item.bump(),
+  }
+}
+--- error
+method 'bump' changes 'self', so 'item' has to be mutable

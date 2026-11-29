@@ -591,3 +591,32 @@ let b = Wrapper(true);
 print(b.doubled());
 --- error
 '+' can't be used on values of type 'bool'
+
+=== an unused generic class is checked for what can't work for any type
+import std::option::{Option};
+class Box<V> {
+  value: V = value;
+  Constructor(value: V);
+
+  pub func get(&self) -> Option<&V> {
+    return self.value;
+  }
+}
+--- error
+type 'V' does not match 'Enum(option::Option<&V>)' in function return type
+
+=== an unused generic class leaves what depends on its type to its uses
+import std::option::{Option};
+class Box<V> {
+  value: V = value;
+  Constructor(value: V);
+
+  pub func same(&self, other: V) -> bool {
+    return self.value == other;
+  }
+
+  pub func get(&self) -> Option<&V> {
+    return &self.value;
+  }
+}
+--- output

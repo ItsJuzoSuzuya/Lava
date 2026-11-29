@@ -27,9 +27,9 @@ pub class Context {
   pub func void_type(&self) -> IntType {
     return IntType::new(self.ref, 0);
   }
-
-  pub func i32_type(&self) -> IntType {
-    return IntType::new(self.ref, 32);
+  
+  pub func int_type(&self, bits: uint32) -> IntType {
+    return IntType::new(self.ref, bits);
   }
 
   pub func ptr_type(&self, address_space: AddressSpace) -> PointerType {
@@ -187,6 +187,14 @@ pub extern type Builder: LLVMBuilderRef {
 
   pub func extract_value(&self, value: LLVMValueRef, index: uint32, name: String) -> LLVMValueRef {
     return LLVMBuildExtractValue(self, value, index, name);
+  }
+
+  /// Widens the int `value` to the int type `ty`: a signed one keeps its 
+  /// sign, an unsigned one gets zeros
+  pub func build_int_extend(&self, value: LLVMValueRef, ty: Type, signed: bool, name: String) -> LLVMValueRef {
+    return signed
+      ? LLVMBuildSExt(self, value, ty, name)
+      : LLVMBuildZExt(self, value, ty, name);
   }
 }
 

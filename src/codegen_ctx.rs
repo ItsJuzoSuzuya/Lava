@@ -1,6 +1,6 @@
 use std::{collections::HashMap, path::Path};
 
-use inkwell::{AddressSpace, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, module::{Linkage, Module}, targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicType, BasicTypeEnum, FunctionType, StructType}, values::{BasicValueEnum, FunctionValue, IntValue, PointerValue, StructValue}};
+use inkwell::{AddressSpace, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, module::{Linkage, Module}, targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, StructType}, values::{BasicValueEnum, FunctionValue, IntValue, PointerValue, StructValue}};
 
 use crate::{expression::Pattern, field::Field, param::Param, runtime, span::Span, sym::{OwnedSlot, Symbol}, r#type::Type};
 
@@ -273,6 +273,93 @@ impl<'ctx> CodegenContext<'ctx> {
         unsafe { self.builder.build_gep(self.context.i8_type(), ptr, &[back], "shared_users").unwrap() }
     }
 
+    // --- Function values ---
+    //
+    // A function value is the address of its code and of what its lambda
+    // captured, its captures, or null if there are none. The code takes the
+    // captures' address first, then the arguments. The captures are a tuple on
+    // the heap with a header like a `Shared`'s: the number of users, then the
+    // function freeing what they own, null if they own nothing. Copies of the
+    // function value share them.
+
+    /// The LLVM type of a function value: its code and captures.
+    pub fn function_value_type(&self) -> StructType<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        self.context.struct_type(&[ptr_ty.into(), ptr_ty.into()], false)
+    }
+
+    /// The LLVM type of the code of a function value of type `ty`, a
+    /// [`Type::Function`]: the captures' address, then its parameters.
+    pub fn function_code_type(&self, ty: &Type) -> FunctionType<'ctx> {
+        let Type::Function { params, ret } = ty else { panic!("'{}' is no function type", ty) };
+        let mut types: Vec<BasicMetadataTypeEnum> = vec![self.context.ptr_type(AddressSpace::default()).into()];
+        types.extend(params.iter().map(|param| -> BasicMetadataTypeEnum { param.to_llvm(self).into() }));
+        ret.to_fn_type(&types, self)
+    }
+
+    /// New captures on the heap holding `values`, a value of the tuple type
+    /// `ty`, with one user. Returns their address, where the tuple is.
+    pub fn new_captures(&self, values: BasicValueEnum<'ctx>, ty: &Type) -> PointerValue<'ctx> {
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let size = ty.to_llvm(self).size_of().expect("captures have a size");
+        let total = self.builder.build_int_add(size, i64_ty.const_int(Self::SHARED_HEADER, false), "captures_size").unwrap();
+        let block = self.builder.build_call(self.libc_function("malloc"), &[total.into()], "captures").unwrap()
+            .try_as_basic_value().basic().unwrap().into_pointer_value();
+        self.builder.build_store(block, i64_ty.const_int(1, false)).unwrap();
+
+        // What frees the values they own when the last user is gone
+        let drop = if self.owns_memory(ty) {
+            let fn_type = self.context.void_type().fn_type(&[ptr_ty.into()], false);
+            let function = self.module.add_function("lava.captures.drop", fn_type, Some(Linkage::Private));
+            let previous = self.builder.get_insert_block();
+            self.builder.position_at_end(self.context.append_basic_block(function, "entry"));
+            self.drop_in_place(function.get_nth_param(0).unwrap().into_pointer_value(), ty);
+            self.builder.build_return(None).unwrap();
+            if let Some(previous) = previous {
+                self.builder.position_at_end(previous);
+            }
+            function.as_global_value().as_pointer_value()
+        } else {
+            ptr_ty.const_null()
+        };
+        let drop_slot = unsafe { self.builder.build_in_bounds_gep(self.context.i8_type(), block, &[i64_ty.const_int(8, false)], "drop_slot").unwrap() };
+        self.builder.build_store(drop_slot, drop).unwrap();
+
+        let captures = unsafe {
+            self.builder.build_in_bounds_gep(self.context.i8_type(), block, &[i64_ty.const_int(Self::SHARED_HEADER, false)], "captured").unwrap()
+        };
+        self.builder.build_store(captures, values).unwrap();
+        captures
+    }
+
+    /// One user less of the captures at `captures`, the last one frees them
+    /// and what they own.
+    fn release_captures(&self, captures: PointerValue<'ctx>) {
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let users_ptr = self.shared_users(captures);
+        let users = self.builder.build_load(i64_ty, users_ptr, "users").unwrap().into_int_value();
+        let left = self.builder.build_int_sub(users, i64_ty.const_int(1, false), "users_left").unwrap();
+        self.builder.build_store(users_ptr, left).unwrap();
+
+        let function = self.current_function();
+        let free_bb = self.context.append_basic_block(function, "last_user");
+        let done_bb = self.context.append_basic_block(function, "captures_released");
+        let last = self.builder.build_int_compare(IntPredicate::EQ, left, i64_ty.const_zero(), "last").unwrap();
+        self.builder.build_conditional_branch(last, free_bb, done_bb).unwrap();
+        self.builder.position_at_end(free_bb);
+        let drop_slot = unsafe { self.builder.build_in_bounds_gep(self.context.i8_type(), users_ptr, &[i64_ty.const_int(8, false)], "drop_slot").unwrap() };
+        let drop = self.builder.build_load(ptr_ty, drop_slot, "drop").unwrap().into_pointer_value();
+        self.build_if_not_null(drop, || {
+            let fn_type = self.context.void_type().fn_type(&[ptr_ty.into()], false);
+            self.builder.build_indirect_call(fn_type, drop, &[captures.into()], "").unwrap();
+        });
+        self.builder.build_call(self.libc_function("free"), &[users_ptr.into()], "").unwrap();
+        self.builder.build_unconditional_branch(done_bb).unwrap();
+        self.builder.position_at_end(done_bb);
+    }
+
     /// A `String` with a copy of the text of `c_string`, a C string a C
     /// function returned. Empty if it's null. C keeps owning `c_string`.
     pub fn from_c_string(&self, c_string: PointerValue<'ctx>) -> StructValue<'ctx> {
@@ -311,7 +398,8 @@ impl<'ctx> CodegenContext<'ctx> {
     /// The variable starts out owning its value and is freed at the end of the
     /// innermost scope, unless it gets moved before.
     pub fn push_owned_var(&mut self, name: String, slot: PointerValue<'ctx>, ty: Type) {
-        let alive = self.build_entry_alloca(self.context.bool_type(), &format!("{}_alive", name));
+        // A function using a global may give it a new value, which sets its flag
+        let alive = self.build_variable_slot(self.context.bool_type(), &format!("{}_alive", name));
         self.builder.build_store(alive, self.context.bool_type().const_int(1, false)).unwrap();
 
         let owned = OwnedSlot { slot, alive, ty: ty.clone() };
@@ -432,7 +520,8 @@ impl<'ctx> CodegenContext<'ctx> {
             return false;
         }
         match ty {
-            Type::Unique(_) | Type::Shared(_) | Type::Buffer(_) => true,
+            // A function value shares what its lambda captured with its copies
+            Type::Unique(_) | Type::Shared(_) | Type::Buffer(_) | Type::Function { .. } => true,
             Type::Class(name) => self.class_field_types.get(name)
                 .is_some_and(|fields| fields.iter().any(|f| self.owns_memory_within(f, depth + 1))),
             Type::Enum(name) => self.enum_variant_types.get(name)
@@ -545,6 +634,12 @@ impl<'ctx> CodegenContext<'ctx> {
                 Type::Unique(_) | Type::Shared(_) | Type::Buffer(_) => {
                     let ptr = self.builder.build_load(ptr_ty, place, "owned").unwrap().into_pointer_value();
                     self.build_if_not_null(ptr, || self.free_owned(ptr, ty));
+                }
+                // One user less of the captures, a function without any has none
+                Type::Function { .. } => {
+                    let env_place = self.builder.build_struct_gep(self.function_value_type(), place, 1, "env_place").unwrap();
+                    let env = self.builder.build_load(ptr_ty, env_place, "env").unwrap().into_pointer_value();
+                    self.build_if_not_null(env, || self.release_captures(env));
                 }
                 Type::Class(name) => {
                     let struct_ty = self.module.get_struct_type(name).expect("struct not defined");
@@ -715,6 +810,18 @@ impl<'ctx> CodegenContext<'ctx> {
                 }
                 tuple.into()
             }
+            // The copy calls the same code with the same captures, they have one user more
+            Type::Function { .. } => {
+                let env = self.builder.build_extract_value(value.into_struct_value(), 1, "env").unwrap().into_pointer_value();
+                self.build_if_not_null(env, || {
+                    let i64_ty = self.context.i64_type();
+                    let users_ptr = self.shared_users(env);
+                    let users = self.builder.build_load(i64_ty, users_ptr, "users").unwrap().into_int_value();
+                    let more = self.builder.build_int_add(users, i64_ty.const_int(1, false), "users_more").unwrap();
+                    self.builder.build_store(users_ptr, more).unwrap();
+                });
+                value
+            }
             Type::Class(name) if self.owns_memory(ty) => {
                 let mut object = value.into_struct_value();
                 let fields = self.class_field_types.get(name).cloned().unwrap_or_default();
@@ -791,6 +898,27 @@ impl<'ctx> CodegenContext<'ctx> {
     pub fn buffer_slot(&self, header: PointerValue<'ctx>, element: &Type, index: IntValue<'ctx>) -> PointerValue<'ctx> {
         let data = self.buffer_data(header);
         unsafe { self.builder.build_in_bounds_gep(element.to_llvm(self), data, &[index], "slot").unwrap() }
+    }
+
+    /// Whether code is generated at the top level of the program, in `main`
+    /// which runs it, outside of any block.
+    pub fn at_top_level(&self) -> bool {
+        self.drop_scopes.len() == 1 && self.loops.is_empty()
+            && self.current_function().get_name().to_bytes() == b"main"
+    }
+
+    /// A slot for the variable `name` of the LLVM type `ty`. A top-level
+    /// variable is a global, so functions can use it too, it starts out zero.
+    /// Any other gets a stack slot, see [`CodegenContext::build_entry_alloca`].
+    pub fn build_variable_slot(&self, ty: impl BasicType<'ctx>, name: &str) -> PointerValue<'ctx> {
+        if !self.at_top_level() {
+            return self.build_entry_alloca(ty, name);
+        }
+        let ty = ty.as_basic_type_enum();
+        let global = self.module.add_global(ty, None, &format!("lava.global.{}", name));
+        global.set_linkage(Linkage::Private);
+        global.set_initializer(&ty.const_zero());
+        global.as_pointer_value()
     }
 
     /// Allocates a stack slot at the start of the current function, so a slot

@@ -1,0 +1,197 @@
+=== lambda with typed parameter
+let add_one = (x: int32) => x + 1;
+print(add_one(4));
+--- output
+5
+
+=== lambda without parameters
+let answer = () => 42;
+print(answer());
+--- output
+42
+
+=== lambda passed to a function gets its parameter types
+func apply(f: func(int32) -> int32, x: int32) -> int32 {
+  return f(x);
+}
+print(apply((x) => x * x, 7));
+--- output
+49
+
+=== named function as a value
+func double(x: int32) -> int32 { return x * 2; }
+func apply(f: func(int32) -> int32, x: int32) -> int32 {
+  return f(x);
+}
+print(apply(double, 10));
+let f = double;
+print(f(3));
+--- output
+20
+6
+
+=== function taking a value where a reference is expected
+func double(x: int32) -> int32 { return x * 2; }
+func apply(f: func(&int32) -> int32, x: int32) -> int32 {
+  return f(&x);
+}
+print(apply(double, 5));
+--- output
+10
+
+=== lambda captures a copy
+mut count = 1;
+let show = () => count;
+count = 5;
+print(show());
+print(count);
+--- output
+1
+5
+
+=== lambda captures a string and an owning value
+class Box { pub data: Buffer<int32> = Buffer<int32>(4); pub n: int32 = n; Constructor(n: int32); }
+func make(greeting: String, n: int32) -> func(String) -> String {
+  let b = Box(n);
+  return (name: String) => greeting + ", " + name + " " + b.n.to_string();
+}
+let hello = make("hello", 7);
+let copy = hello;
+print(hello("lava"));
+print(copy("again"));
+--- output
+hello, lava 7
+hello, again 7
+
+=== lambda with a block body and returns
+let classify = (x: int32) => {
+  if x < 0 {
+    return "negative";
+  }
+  if x == 0 {
+    return "zero";
+  }
+  "positive"
+};
+print(classify(-5));
+print(classify(0));
+print(classify(9));
+--- output
+negative
+zero
+positive
+
+=== lambda returning a lambda
+let adder = (a: int32) => (b: int32) => a + b;
+let add5 = adder(5);
+print(add5(10));
+--- output
+15
+
+=== function value in a field
+class Button {
+  pub on_click: func(int32) -> String = on_click;
+  Constructor(on_click: func(int32) -> String);
+
+  pub func click(&self, times: int32) -> String {
+    return self.on_click(times);
+  }
+}
+let b = Button((n) => "clicked " + n.to_string());
+print(b.click(3));
+--- output
+clicked 3
+
+=== vector of function values
+import std::vector::{Vector};
+mut fns = Vector<func(int32) -> int32>();
+fns.push((x) => x + 1);
+fns.push((x) => x * 10);
+for f in fns {
+  print(f(3));
+}
+--- output
+4
+30
+
+=== map and filter with lambdas
+import std::vector::{Vector};
+mut nums = Vector<int32>();
+nums.push(1);
+nums.push(2);
+nums.push(3);
+let squared = nums.map((x) => x * x);
+print(squared[2]);
+let big = nums.filter((x) => x > 1);
+print(big.len());
+let names = nums.map((x) => "n" + x.to_string());
+print(names[1]);
+--- output
+9
+2
+n2
+
+=== map and filter with named functions
+import std::vector::{Vector};
+func double(x: int32) -> int32 { return x * 2; }
+func is_even(x: &int32) -> bool { return x % 2 == 0; }
+mut nums = Vector<int32>();
+nums.push(1);
+nums.push(2);
+nums.push(3);
+print(nums.map(double)[2]);
+print(nums.filter(is_even).len());
+--- output
+6
+1
+
+=== lambda without a known parameter type
+let f = (x) => x;
+--- error
+can't tell the type of 'x'
+
+=== lambda can't change what it captured
+mut c = 0;
+let f = (x: int32) => { c = x; };
+--- error
+a lambda can't change 'c'
+
+=== lambda can't move what it captured
+class Box { pub data: Buffer<int32> = Buffer<int32>(4); Constructor(); }
+let b = Box();
+let f = () => b;
+--- error
+can't move out of 'b'
+
+=== lambda can't use self
+class A {
+  pub n: int32 = n;
+  Constructor(n: int32);
+  pub func get(&self) -> func() -> int32 { return () => self.n; }
+}
+--- error
+lambdas can't use 'self' yet
+
+=== lambda with the wrong number of parameters
+func apply(f: func(int32) -> int32) -> int32 { return f(1); }
+print(apply((a, b) => a));
+--- error
+this lambda takes 2 parameters
+
+=== lambda giving the wrong type
+func apply(f: func(int32) -> bool) -> bool { return f(1); }
+print(apply((a) => a + 1));
+--- error
+does not match 'bool'
+
+=== function value called with the wrong argument
+let f = (x: int32) => x;
+print(f("a"));
+--- error
+does not match 'int32'
+
+=== function value can't be printed
+let f = (x: int32) => x;
+print(f);
+--- error
+a function can't be printed

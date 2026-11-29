@@ -633,3 +633,11 @@ let b = 2;
 print(a < b);
 --- output
 true
+
+=== an unused generic function is checked for what can't work for any type
+import std::vector::{Vector};
+func first<T>(items: &Vector<T>) -> T {
+  return items;
+}
+--- error
+type '&Class(vector::Vector<T>)' does not match 'T' in function return type

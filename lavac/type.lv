@@ -3,12 +3,56 @@ import llvm;
 import codegen_ctx;
 import std::string::{Print};
 import expression;
+import diagnostic;
+import std::result::{Result};
 
 pub enum TypeAnnotation {
   Array => { element: Unique<TypeAnnotation>, length: Expression }
   Boolean,
+  Int8,
+  Int16,
+  Int24,
   Int32,
+  Int64,
+  UInt8,
+  UInt16,
+  UInt24,
+  UInt32,
+  UInt64,
   Named => String,
+
+  pub func resolve(&self) -> Result<Type, SemanticError> {
+    match self {
+      TypeAnnotation::Array(elem, length) => {
+        let elem_ty = match elem.resolve() {
+          Ok(ty) => ty
+          Err(err) => return Err(err)
+        };
+        match length.eval_const() {
+          Ok(n) => {
+            if n >= 0 && n <= uint32::MAX
+              return Type::Array(shared(elem_ty), n as uint32);
+
+            return Err(SemanticError::IntUnfit(n.to_string(), Type::Int(32, false), length.span));
+          }
+          Err(e) => return Err(e)
+        }
+      }
+      TypeAnnotation::Boolean => Type::Boolean
+      TypeAnnotation::Int8  => Type::Int(8, true)
+      TypeAnnotation::Int16 => Type::Int(16, true)
+      TypeAnnotation::Int24 => Type::Int(24, true)
+      TypeAnnotation::Int32 => Type::Int(32, true)
+      TypeAnnotation::Int64 => Type::Int(64, true)
+      TypeAnnotation::UInt8  => Type::Int(8, false)
+      TypeAnnotation::UInt16 => Type::Int(16, false)
+      TypeAnnotation::UInt24 => Type::Int(24, false)
+      TypeAnnotation::UInt32 => Type::Int(32, false)
+      TypeAnnotation::UInt64 => Type::Int(64, false)
+      TypeAnnotation::Named(def) => Type::Class(def)
+
+    }
+  }
 }
 
 pub enum Type {
@@ -19,8 +63,27 @@ pub enum Type {
   Boolean,
   Class => String,
   Error,
-  Int32,
+  Int => { bits: uint32, signed: bool },
+  Unchecked,
   Void,
+
+  pub func conflicts(&self, other: &Type) -> bool {
+    return self != other && self != Type::Error && other != Type::Error;
+  }
+
+  pub func fits(&self, value: int64) -> bool {
+    match self {
+      Type::Int(8,  true) => value >= int8 ::MIN && value <= int8 ::MAX
+      Type::Int(16, true) => value >= int16::MIN && value <= int16::MAX
+      Type::Int(32, true) => value >= int32::MIN && value <= int32::MAX
+      Type::Int(64, true) => true
+      Type::Int(8,  false) => value >= 0 && value <= uint8::MAX
+      Type::Int(16, false) => value >= 0 && value <= uint16::MAX
+      Type::Int(32, false) => value >= 0 && value <= uint32::MAX
+      Type::Int(64, false) => value >= 0
+      _ => true
+    }
+  }
 
   pub func formatter(&self) -> Option<String> {
     match self {
@@ -32,7 +95,9 @@ pub enum Type {
         return format;
       }
       Type::Boolean => "%s"
-      Type::Int32 => "%d"
+      Type::Int(64, true) => "%ld"
+      Type::Int(64, false) => "%lu"
+      Type::Int(_, signed) => signed ? "%d" : "%u"
       _ => return None
     }
   }
@@ -43,7 +108,8 @@ pub enum Type {
       Type::Boolean => ctx.context.bool_type(),   // i1
       Type::Class(name) => panic("classes aren't supported in codegen yet: " + name),
       Type::Error => panic("No llvm type for 'Type::Error'")
-      Type::Int32 => ctx.context.i32_type(),
+      Type::Int(bits, signed) => ctx.context.int_type(bits, signed),
+      Type::Unchecked => panic("internal error: an unchecked type reached codegen"),
       Type::Void => ctx.context.void_type(),
     }
   }
@@ -56,7 +122,8 @@ impl Print for Type {
       Type::Boolean => "bool"
       Type::Class(name) => name
       Type::Error => "Error"
-      Type::Int32 => "int32"
+      Type::Int(bits, signed)  => signed ? "int" + bits.to_string() : "uint" + bits.to_string()
+      Type::Unchecked => "Unchecked"
       Type::Void => "void"
     }
   }

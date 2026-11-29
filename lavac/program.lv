@@ -16,7 +16,7 @@ import diagnostic;
 pub class Program {
   pub context: CodegenContext;
 
-  pub func build(&self, graph: &ModuleGraph) -> Result<Path, Vector<Diagnostic>> {
+  pub func build(&self, graph: &ModuleGraph, executable: &Path) -> Result<Path, Vector<Diagnostic>> {
     self.context.build_entry();
 
     mut asts = Vector<Vector<Statement>>();
@@ -54,7 +54,7 @@ pub class Program {
     }
 
     if !self.context.builder.get_insert_block().has_terminator() {
-      let zero = self.context.context.i32_type().const_int(0, false);
+      let zero = self.context.context.int_type(32).const_int(0, false);
       self.context.builder.build_return(Some(zero));
     }
 
@@ -73,14 +73,14 @@ pub class Program {
       let layout = machine.new_layout();
       self.context.module.set_layout(layout);
 
-      let object = Path("build/main.o");
+      let object = Path(executable.to_string() + ".o");
       let err = machine.compile(self.context.module, object);
       if err is Some(e) {
         diagnostics.push(Diagnostic(CompileError::CompilationFailure(e), None));
         return Err(diagnostics);
       }
 
-      match self.link(object, Path("build/main")) {
+      match self.link(object, executable){
         Ok(exec) => return exec
         Err(e) => {
           diagnostics.push(Diagnostic(CompileError::LinkingFailure(e), None));

@@ -1554,6 +1554,28 @@ impl<'a> Walker<'a> {
                     self.expr(value);
                 }
             }
+            ExprKind::Lambda { params, body, .. } => {
+                self.scopes.push(HashMap::new());
+                let end = body.stmts.iter().map(|s| s.span.line)
+                    .chain(body.value.iter().map(|v| v.span.line))
+                    .max()
+                    .unwrap_or(expr.span.line);
+                for param in params {
+                    // A function used as a value has made up parameters, they aren't in the code
+                    if param.name.contains('$') {
+                        continue;
+                    }
+                    let ty = param.ty.clone().unwrap_or(Type::Unknown);
+                    self.declare_local(&param.name, param.span.clone(), DefKind::Param, &ty, false, end);
+                }
+                for stmt in &body.stmts {
+                    self.stmt(stmt);
+                }
+                if let Some(value) = &body.value {
+                    self.expr(value);
+                }
+                self.close_scope(end);
+            }
             ExprKind::ModuleImport { .. } | ExprKind::Boolean(_) | ExprKind::FloatLiteral(_)
             | ExprKind::IntLiteral(_) | ExprKind::StringLiteral(_) => {}
         }

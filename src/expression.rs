@@ -1,4 +1,4 @@
-use std::fm::Display;
+use std::fmt::Display;
 use std::ops::Neg;
 
 use inkwell::AddressSpace;
@@ -10,7 +10,7 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, Int
 
 use crate::codegen_ctx::{CodegenError, CodegenContext, function_symbol};
 use crate::runtime;
-use crate::sema::{CLONE, GET, SLICE_LEN, compares_contents, without_refs};
+use crate::sema::{CALL_VALUE, CLONE, GET, SLICE_LEN, compares_contents, without_refs};
 use crate::span::Span;
 use crate::statement::{Stmt, bind_is_patterns, codegen_if, codegen_is, codegen_match};
 use crate::sym::OwnedSlot;
@@ -376,6 +376,30 @@ pub enum ExprKind {
         type_args: Vec<Type>,
         fields: Vec<(String, Expr)>,
     },
+    /// `(x) => x * 2` or `(a: int32, b: int32) => { ... }`, a function value
+    /// of type [`Type::Function`]. Parameters without a type get it from where
+    /// the lambda goes, like the parameter of `map`. A function's name used
+    /// as a value becomes a lambda calling it.
+    Lambda {
+        params: Vec<LambdaParam>,
+        /// The body as parsed. Sema turns its value into a `return`, so
+        /// afterwards it's only statements, like a function's body.
+        body: Block,
+        /// The variables from around the lambda it uses, with their type
+        /// there. It gets copies of them when it's made, a `&T` gives a copy
+        /// of the `T`. Filled in by sema.
+        captures: Vec<(String, Type)>,
+    },
+}
+
+/// A parameter of a [`ExprKind::Lambda`].
+#[derive(Debug, Clone)]
+pub struct LambdaParam {
+    pub name: String,
+    /// The type as written, `None` if it comes from where the lambda goes.
+    /// Sema fills in the type it has.
+    pub ty: Option<Type>,
+    pub span: Span,
 }
 
 impl Display for ExprKind {
@@ -416,6 +440,10 @@ impl Display for ExprKind {
             ExprKind::ColonAccess { name, tag, .. }    => write!(f, "{}::{}", name, tag),
             ExprKind::FieldAccess { object, field }    => write!(f, "{}.{}", object.kind, field),
             ExprKind::FunctionCall { name, .. }        => write!(f, "{}()", name),
+            ExprKind::Lambda { params, .. } => {
+                let params: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+                write!(f, "({}) => ..", params.join(", "))
+            }
             ExprKind::ModuleImport { name, .. }              => write!(f, "{}", name),
 
             ExprKind::EnumInit { name, .. }            => write!(f, "{}(..)", name),
@@ -767,6 +795,12 @@ impl Expr {
                 };
                 Some(Box::new(result))
             }
+            // The limits of an integer type, like `int32::MAX`
+            ExprKind::ColonAccess { tag, .. } if self.ty.int_limit(tag).is_some() => {
+                let bits = self.ty.int_limit(tag).expect("checked by the guard");
+                let int_ty = self.ty.to_llvm(ctx).into_int_type();
+                Some(Box::new(int_ty.const_int(bits, false).into()))
+            }
             ExprKind::ColonAccess { .. } => {
                 unreachable!("ColonAccess must be lowered to a constructor call by sema before codegen")
             }
@@ -795,6 +829,10 @@ impl Expr {
                     let receiver = receiver.as_ref().expect("clone has a receiver");
                     let original = borrowed_value(ctx, receiver, &self.ty);
                     return Some(Box::new(ctx.deep_clone(original, &self.ty)));
+                }
+                if mangled == CALL_VALUE {
+                    let callee = receiver.as_ref().expect("a call of a function value has it as receiver");
+                    return codegen_value_call(ctx, callee, params).map(Box::new);
                 }
                 // A `Shared` or `Unique` points to its value, that's the reference
                 if mangled == GET {
@@ -846,38 +884,7 @@ impl Expr {
                         let arg_infos: Vec<_> = infos.iter().filter(|(n, _, _)| n != "self").collect();
                         for (i, (_, def_ty, default)) in arg_infos.iter().enumerate() {
                             let value: BasicValueEnum = match params.get(i) {
-                                Some(passed) => {
-                                    let needs_ref = matches!(def_ty, Type::Ref(_))
-                                        && !matches!(passed.ty, Type::Ref(_));
-                                    // `self` of a class method holds the object's address, that's the reference
-                                    let holds_address = match &passed.kind {
-                                        ExprKind::Identifier(name) => ctx.scope.get(name)
-                                            .is_some_and(|s| s.ty.is_pointer_type() && !passed.ty.to_llvm(ctx).is_pointer_type()),
-                                        _ => false,
-                                    };
-                                    if needs_ref && holds_address {
-                                        let ExprKind::Identifier(name) = &passed.kind else { unreachable!() };
-                                        variable_address(ctx, name, &passed.span).into()
-                                    } else if needs_ref {
-                                        match passed.codegen_place(ctx) {
-                                            Some(ptr) => ptr.into(),
-                                            // A value like a call's result is lent from a slot, freed when the expression ends
-                                            None => {
-                                                let value = *passed.codegen(ctx).unwrap();
-                                                if ctx.owns_memory(&passed.ty) {
-                                                    ctx.push_temporary(value, &passed.ty);
-                                                    ctx.temporaries.last().unwrap().0.into()
-                                                } else {
-                                                    let slot = ctx.build_entry_alloca(value.get_type(), "lent");
-                                                    ctx.builder.build_store(slot, value).unwrap();
-                                                    slot.into()
-                                                }
-                                            }
-                                        }
-                                    } else {
-                                        *passed.codegen(ctx).unwrap()
-                                    }
-                                },
+                                Some(passed) => codegen_argument(ctx, passed, def_ty),
                                 None => {
                                     let default_expr = default.as_ref().unwrap_or_else(|| {
                                         let source = ctx.source.clone();
@@ -917,8 +924,142 @@ impl Expr {
             ExprKind::StructInit { .. } => {
                 unreachable!("StructInit must be lowered to FunctionCall by sema before codegen")
             }
+            ExprKind::Lambda { params, body, captures } => Some(Box::new(codegen_lambda(ctx, &self.ty, params, &body.stmts, captures, span))),
         }
     }
+}
+
+/// The value passed for `passed` to a parameter of type `def_ty`: its
+/// address for a `&` parameter, if it isn't a reference already, else the
+/// value itself.
+fn codegen_argument<'ctx>(ctx: &mut CodegenContext<'ctx>, passed: &Expr, def_ty: &Type) -> BasicValueEnum<'ctx> {
+    let needs_ref = matches!(def_ty, Type::Ref(_)) && !matches!(passed.ty, Type::Ref(_));
+    // `self` of a class method holds the object's address, that's the reference
+    let holds_address = match &passed.kind {
+        ExprKind::Identifier(name) => ctx.scope.get(name)
+            .is_some_and(|s| s.ty.is_pointer_type() && !passed.ty.to_llvm(ctx).is_pointer_type()),
+        _ => false,
+    };
+    if needs_ref && holds_address {
+        let ExprKind::Identifier(name) = &passed.kind else { unreachable!() };
+        return variable_address(ctx, name, &passed.span).into();
+    }
+    if !needs_ref {
+        return *passed.codegen(ctx).unwrap();
+    }
+    match passed.codegen_place(ctx) {
+        Some(ptr) => ptr.into(),
+        // A value like a call's result is lent from a slot, freed when the expression ends
+        None => {
+            let value = *passed.codegen(ctx).unwrap();
+            if ctx.owns_memory(&passed.ty) {
+                ctx.push_temporary(value, &passed.ty);
+                ctx.temporaries.last().unwrap().0.into()
+            } else {
+                let slot = ctx.build_entry_alloca(value.get_type(), "lent");
+                ctx.builder.build_store(slot, value).unwrap();
+                slot.into()
+            }
+        }
+    }
+}
+
+/// Calls the function value `callee` with `args`, see [`CALL_VALUE`]. Gives
+/// its result, `None` if it gives nothing.
+fn codegen_value_call<'ctx>(ctx: &mut CodegenContext<'ctx>, callee: &Expr, args: &[Expr]) -> Option<BasicValueEnum<'ctx>> {
+    let fn_ty = without_refs(&callee.ty).clone();
+    let Type::Function { params, .. } = &fn_ty else { unreachable!("sema only calls function values") };
+    let value = borrowed_value(ctx, callee, &fn_ty).into_struct_value();
+    let code = ctx.builder.build_extract_value(value, 0, "code").unwrap().into_pointer_value();
+    let captures = ctx.builder.build_extract_value(value, 1, "captures").unwrap();
+    let mut llvm_args: Vec<BasicMetadataValueEnum> = vec![captures.into()];
+    for (arg, ty) in args.iter().zip(params) {
+        llvm_args.push(codegen_argument(ctx, arg, ty).into());
+    }
+    let result = ctx.builder.build_indirect_call(ctx.function_code_type(&fn_ty), code, &llvm_args, "called").unwrap();
+    result.try_as_basic_value().basic()
+}
+
+/// Generates the code of a lambda with the type `ty`, the parameters `params`
+/// and the checked `body`, and gives the function value made of it.
+///
+/// Its captures are copied right here, from the variables of the same names.
+/// The lambda reads them in place, like other variables.
+fn codegen_lambda<'ctx>(ctx: &mut CodegenContext<'ctx>, ty: &Type, params: &[LambdaParam], body: &[Stmt], captures: &[(String, Type)], span: &Span) -> BasicValueEnum<'ctx> {
+    let Type::Function { params: param_types, ret } = ty else { unreachable!("a lambda has a function type") };
+    let ptr_ty = ctx.context.ptr_type(AddressSpace::default());
+    let captured: Vec<Type> = captures.iter().map(|(_, ty)| without_refs(ty).clone()).collect();
+    let captures_ty = Type::Tuple(captured.clone());
+
+    let captures_ptr = if captures.is_empty() {
+        ptr_ty.const_null()
+    } else {
+        let tuple_ty = captures_ty.to_llvm(ctx).into_struct_type();
+        let mut tuple = tuple_ty.get_undef();
+        for (i, ((name, outer_ty), ty)) in captures.iter().zip(&captured).enumerate() {
+            let variable = Expr { kind: ExprKind::Identifier(name.clone()), span: span.clone(), ty: outer_ty.clone() };
+            let value = borrowed_value(ctx, &variable, ty);
+            let copy = ctx.deep_clone(value, ty);
+            tuple = ctx.builder.build_insert_value(tuple, copy, i as u32, "captured").unwrap().into_struct_value();
+        }
+        ctx.new_captures(tuple.into(), &captures_ty)
+    };
+
+    let function = ctx.module.add_function("lava.lambda", ctx.function_code_type(ty), Some(Linkage::Private));
+    let prev_block = ctx.builder.get_insert_block().expect("a lambda is made inside a function");
+    // Like a function, it has its own variables, values to free and loops
+    let prev_scope = ctx.scope.clone();
+    let prev_drops = std::mem::replace(&mut ctx.drop_scopes, vec![Vec::new()]);
+    let prev_loops = std::mem::take(&mut ctx.loops);
+    let prev_temporaries = std::mem::take(&mut ctx.temporaries);
+    let prev_pending = std::mem::take(&mut ctx.pending_is);
+    let prev_keep = std::mem::replace(&mut ctx.keep_is_bindings, false);
+    ctx.builder.position_at_end(ctx.context.append_basic_block(function, "entry"));
+
+    if !captures.is_empty() {
+        let tuple_ty = captures_ty.to_llvm(ctx).into_struct_type();
+        let place = function.get_nth_param(0).unwrap().into_pointer_value();
+        for (i, ((name, _), ty)) in captures.iter().zip(&captured).enumerate() {
+            let slot = ctx.builder.build_struct_gep(tuple_ty, place, i as u32, name).unwrap();
+            ctx.push_var(name.clone(), ty.to_llvm(ctx), slot, ty.class_name());
+        }
+    }
+    for (i, (param, ty)) in params.iter().zip(param_types).enumerate() {
+        let llvm_ty = ty.to_llvm(ctx);
+        let value = function.get_nth_param(i as u32 + 1).unwrap();
+        let slot = ctx.builder.build_alloca(llvm_ty, &param.name).unwrap();
+        ctx.builder.build_store(slot, value).unwrap();
+        // What's passed in belongs to the lambda now, like for a function
+        if ctx.owns_memory(ty) {
+            ctx.push_owned_var(param.name.clone(), slot, ty.clone());
+        } else {
+            ctx.push_var(param.name.clone(), llvm_ty, slot, ty.class_name());
+        }
+    }
+    for stmt in body {
+        stmt.codegen(ctx);
+    }
+    if ctx.builder.get_insert_block().and_then(|b| b.get_terminator()).is_none() {
+        ctx.emit_all_drops();
+        if **ret == Type::Void {
+            ctx.builder.build_return(None).unwrap();
+        } else {
+            // Sema made sure every way through it returns
+            ctx.builder.build_unreachable().unwrap();
+        }
+    }
+
+    ctx.builder.position_at_end(prev_block);
+    ctx.scope = prev_scope;
+    ctx.drop_scopes = prev_drops;
+    ctx.loops = prev_loops;
+    ctx.temporaries = prev_temporaries;
+    ctx.pending_is = prev_pending;
+    ctx.keep_is_bindings = prev_keep;
+
+    let value = ctx.function_value_type().get_undef();
+    let value = ctx.builder.build_insert_value(value, function.as_global_value().as_pointer_value(), 0, "function").unwrap();
+    ctx.builder.build_insert_value(value, captures_ptr, 1, "function").unwrap().into_struct_value().into()
 }
 
 impl Codegen for Expr {

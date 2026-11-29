@@ -1,0 +1,88 @@
+=== function reads and changes top-level variables
+let STEP: int32 = 5;
+mut COUNT: int32 = 0;
+mut LOG: String = "";
+func bump() {
+  COUNT += STEP;
+  LOG = LOG + "x";
+}
+bump();
+bump();
+print(COUNT);
+print(LOG);
+--- output
+10
+xx
+
+=== function gives an owning global a new value
+class Box { pub data: Buffer<int32> = Buffer<int32>(1); pub n: int32 = n; Constructor(n: int32); }
+mut B = Box(1);
+func f() { B = Box(9); }
+f();
+f();
+print(B.n);
+--- output
+9
+
+=== each module has its own globals
+--- file a.lv
+mut COUNT: int32 = 100;
+pub func tick() -> int32 { COUNT += 1; return COUNT; }
+--- file main.lv
+import a;
+mut COUNT: int32 = 0;
+func mine() -> int32 { COUNT += 10; return COUNT; }
+print(a::tick());
+print(mine());
+print(a::tick());
+--- output
+101
+10
+102
+
+=== a parameter hides a global
+let NAME: String = "global";
+func f(NAME: String) -> String { return NAME; }
+print(f("param"));
+print(NAME);
+--- output
+param
+global
+
+=== function can't move a global out
+class Box { pub data: Buffer<int32> = Buffer<int32>(1); Constructor(); }
+let B = Box();
+func f() -> Box { return B; }
+--- error
+can't move out of 'B'
+
+=== top-level code can't move a global a function uses
+class Box { pub data: Buffer<int32> = Buffer<int32>(1); pub n: int32 = n; Constructor(n: int32); }
+let B = Box(1);
+func f() { print(B.n); }
+f();
+let other = B;
+--- error
+a function uses it
+
+=== function can't use a global moved before
+class Box { pub data: Buffer<int32> = Buffer<int32>(1); pub n: int32 = n; Constructor(n: int32); }
+let B = Box(1);
+let other = B;
+func f() { print(B.n); }
+--- error
+use of moved value 'B'
+
+=== a variable in a block hides a global
+class Box { pub data: Buffer<int32> = Buffer<int32>(1); pub n: int32 = n; Constructor(n: int32); }
+let B = Box(1);
+func f() { print(B.n); }
+if true {
+  let B = Box(5);
+  let c = B;
+  print(c.n);
+}
+f();
+--- output
+5
+1

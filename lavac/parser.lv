@@ -66,6 +66,7 @@ pub class Parser {
       self.expect(TokenKind::Semicolon);
       return Statement(StmtKind::Assignment(name, value), token.span);
     }
+    self.expect(TokenKind::Semicolon);
     return Statement(StmtKind::Expression(expr), token.span);
   }
 
@@ -100,7 +101,7 @@ pub class Parser {
 
   pub func parse_level(mut &self, level: Precidence = Precidence::Comparision) -> Expression {
     if level == Precidence::Primary 
-      return self.parse_primary();
+      return self.parse_postfix();
 
     if level == Precidence::Unary {
       if !level.has(self.peek().kind) 
@@ -126,6 +127,35 @@ pub class Parser {
     return lhs;
   }
 
+  func parse_postfix(mut &self) -> Expression {
+    mut expr = self.parse_primary();
+    while self.peek().kind == TokenKind::Dot {
+      self.consume();
+      let method = self.next_token();
+      let span = expr.span.to(method.span);
+      
+      if self.peek().kind == TokenKind::LParen {
+        self.consume();
+        let args = self.parse_args();
+        expr = Expression(ExprKind::MethodCall(unique(expr), method, args), span, Type::Void);
+      } else {
+        // FieldAccess
+      }
+    }
+    return expr;
+  }
+
+  func parse_args(mut &self) -> Vector<Expression> {
+    mut args = Vector<Expression>();
+    while self.peek().kind != TokenKind::RParen && !self.peek().is_eof() {
+      args.push(self.parse_expr());
+      if self.peek().kind != TokenKind::RParen
+        self.expect(TokenKind::Comma);
+    }
+    self.consume();
+    return args;
+  }
+
   func parse_primary(mut &self) -> Expression {
     let token = self.next_token();
     match token.kind {
@@ -133,9 +163,9 @@ pub class Parser {
       TokenKind::True => Expression(ExprKind::Boolean(true), token.span, Type::Boolean),
       TokenKind::False => Expression(ExprKind::Boolean(false), token.span, Type::Boolean),
 
-      TokenKind::IntLiteral(val) => Expression(ExprKind::IntLiteral(val), token.span, Type::Int32),
+      TokenKind::IntLiteral(val) => Expression(ExprKind::IntLiteral(val), token.span, Type::Unchecked),
 
-      TokenKind::Identifier(name) => Expression(ExprKind::Identifier(name), token.span, Type::Void)
+      TokenKind::Identifier => self.parse_identifier(token)
       TokenKind::LBracket => self.parse_array(token.span)
       _ => {
         self.error(ParseError::ExpectedExpression(token));
@@ -150,7 +180,11 @@ pub class Parser {
     let body = self.parse_block();
     let span = condition.span;
     let kind = ExprKind::If(unique(condition), unique(body), None);
-    return Expression(kind, span, Type::Void);
+    return Expression(kind, span, type::Type::Void);
+  }
+
+  func parse_identifier(&self, name: Token) -> Expression {
+    return Expression(ExprKind::Identifier(name.as_string()), name.span, Type::Void);
   }
 
   func parse_array(mut &self, start: Span) -> Expression {
@@ -169,8 +203,16 @@ pub class Parser {
   func parse_type(mut &self) -> Option<TypeAnnotation> {
     let token = self.next_token();
     let type = match token.kind {
-      TokenKind::Int32Ty => TypeAnnotation::Int32
       TokenKind::BoolTy => TypeAnnotation::Boolean
+      TokenKind::Int8Ty  => TypeAnnotation::Int8
+      TokenKind::Int16Ty => TypeAnnotation::Int16
+      TokenKind::Int32Ty => TypeAnnotation::Int32
+      TokenKind::Int64Ty => TypeAnnotation::Int64
+      TokenKind::UInt8Ty  => TypeAnnotation::UInt8
+      TokenKind::UInt16Ty => TypeAnnotation::UInt16
+      TokenKind::UInt32Ty => TypeAnnotation::UInt32
+      TokenKind::UInt64Ty => TypeAnnotation::UInt64
+
       TokenKind::Identifier(name) => TypeAnnotation::Named(name),
       kind => {
         self.error(ParseError::UnexpectedToken(token, kind));

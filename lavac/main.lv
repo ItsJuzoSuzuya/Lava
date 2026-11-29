@@ -13,16 +13,31 @@ import codegen_ctx;
 import diagnostic;
 import std::hashmap::{HashMap};
 
+let USAGE: String = "lava, the Lava compiler
+
+usage:
+  lava run [file] [-- args]     build and run a program, passing it args
+  lava build [file] [-o path]   build a program into an executable
+  lava lint [file]              check a program and print warnings
+  lava new <name>               create a project in a new directory
+  lava lsp                      run the language server on stdin and stdout
+  lava help                     show this help
+  lava version                  show the version
+
+[file] is the program's main file, `main.lv` in the current directory by
+default. Builds go into a `build` directory next to it.";
+
 func main() -> int32 {
   CodegenContext::initialize_native_target();
 
-  let args = args().collect();
-  match args[1] {
-    "run" => {
-      let main = main_file(args.at(2) ?? "main.lv");
-      run_file(main);
+  let args = args().skip(1).collect();
+  match args {
+    ["build", ..] => return build_command(&args).to_int(),
+    ["run", ..] => {
+      let main = main_file(args.at(1) ?? "main.lv");
+      return run_file(main).to_int();
     },
-    "build" => build_command(&args)
+    _ => print(USAGE)
   }
 
   ExitCode::Success.to_int()
@@ -42,17 +57,24 @@ func main_file(file: &String) -> Path {
 
 
 /// `lava build [file] [-o path]`
-func build_command(args: &Vector<String>) -> Result<ExitCode, String> {
+func build_command(args: &Vector<String>) -> ExitCode {
     let (files, output) = match args {
         [..rest, "-o", output] => (rest.clone(), Some(Path(output.clone()))),
         rest => (rest.clone(), None),
     };
 
-    let file = files.len() > 2 ? files[2].clone() : "main.lv";
+    let file = files.len() > 1 ? files[1].clone() : "main.lv";
     let main = main_file(file);
 
     let executable = build(main, output);
-    Ok(ExitCode::Success)
+    return match executable {  
+      Ok(_) => ExitCode::Success
+      Err(diagnostics, sources) => {
+        print_errors(diagnostics, sources);
+        ExitCode::Failed
+      }
+    };
+
 }
 
 func build(main: Path, output: Option<Path>) -> Result<Path, (Vector<Diagnostic>, HashMap<Path, String>)> {
@@ -63,23 +85,27 @@ func build(main: Path, output: Option<Path>) -> Result<Path, (Vector<Diagnostic>
   if create_dir_all(&build_dir) is Err(err) 
     panic("filesystem error: couldnt create build directory as " + build_dir.to_string() + " \n" + err);
 
-  let object = build_dir.join(name + ".o");
   let executable = output ?? build_dir.join(name);
   let context = Context();
 
   let program = Program(CodegenContext(&context));
   let graph = ModuleGraph(main);
-  if program.build(graph) is Err(errs)
+  if program.build(graph, executable) is Err(errs)
     return Err(errs, graph.sources);
+
+  print("built " + executable.to_string());
 
   return executable;
 }
 
-func run_file(file: Path) {
+func run_file(file: Path) -> ExitCode {
   let build = build(file, None);
   match build {
-    Ok(executable) => process::run(executable.to_string())
-    Err(errors, sources) => print_errors(errors, sources)
+    Ok(executable) => process::run(executable.to_string()) ?? ExitCode::Failed
+    Err(errors, sources) => {
+      print_errors(errors, sources);
+      ExitCode::Failed
+    }
   };
 }
 

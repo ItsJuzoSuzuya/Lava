@@ -29,16 +29,18 @@ pub enum BinaryOp {
   pub func result_type(&self, lhs: Type, rhs: Type) -> Option<Type> {
     match self {
       // arithmetic: two numbers give a number
-      BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem =>
-        lhs == Type::Int32 && rhs == Type::Int32 ? Some(Type::Int32) : None,
+      BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+        return lhs is Type::Int(l_bits, l_signed) && rhs is Type::Int(r_bits, r_signed) && 
+          l_bits ==  r_bits && l_signed == r_signed ? Type::Int(l_bits, l_signed) : None;
+      }
 
       // ordering: two numbers give a bool
       BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq =>
-        lhs == Type::Int32 && rhs == Type::Int32 ? Some(Type::Boolean) : None,
+        BinaryOp::Add.result_type(lhs, rhs) is Some(_) ? Type::Boolean : None
 
       // equality: any two values of the same type give a bool
       BinaryOp::Eq | BinaryOp::NotEq =>
-        lhs == rhs ? Some(Type::Boolean) : None,
+        !lhs.conflicts(rhs) ? Type::Boolean : None,
     }
   }
 }
