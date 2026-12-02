@@ -620,3 +620,23 @@ class Box<V> {
   }
 }
 --- output
+
+=== instances for a value and a Unique of it are different
+import std::option::{Option};
+class Expr {
+  pub n: int32 = n;
+  Constructor(n: int32);
+}
+let a: Option<Unique<Expr>> = Some(unique(Expr(1)));
+let b: Option<Expr> = Some(Expr(2));
+match a {
+  Some(v) => print(v.n),
+  None => print(-1)
+}
+match b {
+  Some(v) => print(v.n),
+  None => print(-1)
+}
+--- output
+1
+2

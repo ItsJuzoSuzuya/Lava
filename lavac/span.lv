@@ -9,7 +9,7 @@ pub class Span {
   Constructor(line: uint32, col: uint32, len: uint32);
 
   pub func to(&self, end: &Span) -> Span {
-    mut span = Span (self.line, self.col, 0);
+    mut span = Span (self.line, self.col, end.end_col - self.col);
     span.end_line = end.end_line;
     span.end_col = end.end_col;
     return span;

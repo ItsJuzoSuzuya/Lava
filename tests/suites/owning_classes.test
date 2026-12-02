@@ -246,6 +246,74 @@ class Name {
 --- error
 can't move out of 'self.text', it's only borrowed, use 'self.text.clone()' for a copy
 
+=== a field of mut self moves out if it gets a value again
+import std::vector::{Vector};
+class Scopes {
+  names: Vector<String> = ["outer"];
+
+  pub func inner(mut &self) {
+    let outer = self.names;
+    self.names = ["inner"];
+    print(self.names[0]);
+    self.names = outer;
+    print(self.names[0]);
+  }
+}
+mut s = Scopes();
+s.inner();
+s.inner();
+--- output
+inner
+outer
+inner
+outer
+
+=== a field moved out of mut self has to get a value again
+import std::vector::{Vector};
+class Scopes {
+  names: Vector<String> = ["outer"];
+
+  pub func take(mut &self, give_back: bool) {
+    let outer = self.names;
+    if give_back {
+      self.names = outer;
+    }
+  }
+}
+--- error
+'self.names' was moved out and the function ends before it gets a value again
+
+=== a field moved out of mut self has to get a value again before return
+class Name {
+  text: Unique<int32> = text;
+
+  Constructor(text: Unique<int32>);
+
+  pub func get(mut &self) -> Unique<int32> {
+    return self.text;
+  }
+}
+--- error
+'self.text' was moved out and the function ends before it gets a value again
+
+=== self can't be used while a field is moved out
+import std::vector::{Vector};
+class Scopes {
+  names: Vector<String> = ["outer"];
+
+  pub func count(&self) -> uint64 {
+    return self.names.len();
+  }
+
+  pub func inner(mut &self) {
+    let outer = self.names;
+    print(self.count());
+    self.names = outer;
+  }
+}
+--- error
+use of moved value 'self.names'
+
 === a field of a temporary moves out
 class Name {
   pub text: String = text;

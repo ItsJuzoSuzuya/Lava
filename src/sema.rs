@@ -1,4 +1,4 @@
-use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}};
+use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, rc::Rc};
 
 use crate::{declaration::{Declaration, DeclarationKind, Extern, ExternItem, TypeParam, Visibility}, diagnostic::{self, CompileError}, module::{self, Import}, runtime, expression::{Block, Expr, ExprKind, LambdaParam, MatchArm, Pattern, prelude_variant_enum}, field::Field, param::Param, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
 
@@ -219,13 +219,15 @@ impl SemanticError {
 
 /// A generic function, method, class or enum together with where it's declared,
 /// since its instances are checked in that context.
+///
+/// Cheap to clone, every method of every instance keeps one, see [`LazyMethod`].
 #[derive(Clone)]
 struct GenericDecl {
-    decl: Declaration,
+    decl: Rc<Declaration>,
     module: String,
-    source: String,
+    source: Rc<str>,
     /// What the module declaring it imports, its body uses those names.
-    imports: Imports,
+    imports: Rc<Imports>,
     /// The class a generic method belongs to, `None` for everything else.
     class: Option<String>,
     /// Type arguments already fixed by the surroundings, like `T = int32` for a
@@ -250,8 +252,8 @@ struct PendingInstance {
     decl: Declaration,
     subst: HashMap<String, Type>,
     module: String,
-    source: String,
-    imports: Imports,
+    source: Rc<str>,
+    imports: Rc<Imports>,
 }
 
 /// A method of an instance of a generic class or enum, like `push` of
@@ -287,7 +289,7 @@ struct OpaqueReturn {
     trait_name: String,
     method: String,
     span: Span,
-    source: String,
+    source: Rc<str>,
 }
 
 /// The steps of checking a program, see [`Sema::check_phase`]. Each runs for
@@ -373,7 +375,7 @@ pub struct Sema {
     lazy_methods: HashMap<String, LazyMethod>,
     /// Every function and method a call went to, by mangled name, with where
     /// it was called first and that module's source, for errors.
-    used_functions: HashMap<String, (Span, String)>,
+    used_functions: HashMap<String, (Span, Rc<str>)>,
     /// Lazy methods something called, waiting to be checked.
     used_methods: Vec<String>,
     /// Set while an instance of a generic class or enum is checked, see [`LazyInstance`].
@@ -451,7 +453,7 @@ pub struct Sema {
     loop_depth: usize,
     /// Name of the module currently being checked.
     module: String,
-    source: String,
+    source: Rc<str>,
     /// `extern func`s by mangled name, the C functions they call.
     externs: HashMap<String, Extern>,
     /// Names of the `extern type`s, see [`Type::Handle`].
@@ -526,8 +528,8 @@ struct Snapshot {
     current_trait: Option<String>,
     type_subst: HashMap<String, Type>,
     module: String,
-    source: String,
-    imports: Imports,
+    source: Rc<str>,
+    imports: Rc<Imports>,
 }
 
 impl Sema {
@@ -547,7 +549,7 @@ impl Sema {
             moved: HashSet::new(), borrowed: HashSet::new(), binding_roots: HashMap::new(),
             globals: HashSet::new(), used_globals: RefCell::new(HashSet::new()), in_lambda: false,
             pattern_owner: Owner::Temporary, is_bindings: Vec::new(), keep_is_bindings: false, borrowing: false, field_object: false,
-            source: String::new(), module: String::new(), current_return_type: None, oversized_literals: HashMap::new(), loop_depth: 0,
+            source: Rc::from(""), module: String::new(), current_return_type: None, oversized_literals: HashMap::new(), loop_depth: 0,
             externs: HashMap::new(), handles: HashSet::new(), handle_bases: HashMap::new(), method_target: None, method_target_used: Cell::new(false), imported_modules: Vec::new(), module_names: HashMap::new(), plain_names: HashMap::new(), ambiguous: HashMap::new(), aliases: HashMap::new(), imported_items: Vec::new(),
             errors: Vec::new(), used_unknown: Cell::new(false), probing: false, probe_targets: Vec::new(),
         };
@@ -562,7 +564,7 @@ impl Sema {
     /// which has the imports `imports`.
     ///
     /// Declarations of previously checked modules stay known, local variables are dropped.
-    pub fn enter_module(&mut self, module: String, source: String, imports: &[Import]) {
+    pub fn enter_module(&mut self, module: String, source: Rc<str>, imports: &[Import]) {
         self.module = module;
         self.source = source;
         self.scope.clear();
@@ -1056,7 +1058,17 @@ impl Sema {
     ///
     /// Panics if the place is borrowed, like a field of `self`.
     fn move_out_of(&mut self, place: &Expr, what: &str, span: &Span) {
+        // Like `d.name` of a `d: &&Decl`, see `collapse_refs`
+        if through_deref(place) {
+            SemanticError::CannotMoveBorrowed { what: what.to_string(), span: span.clone() }.throw(&self.source);
+        }
         let Some(root) = root_variable(place) else { return };
+        // Out of a `mut &self` or `mut &` parameter it's fine if the field gets a value
+        // again before the function ends, see `check_given_back`
+        if !what.contains("[..]") && self.lent_mutably(root) {
+            self.moved.insert(what.to_string());
+            return;
+        }
         let through_reference = self.scope.get(root).is_some_and(|(ty, _)| matches!(ty, Type::Ref(_) | Type::Slice(_)));
         if through_reference {
             SemanticError::CannotMoveBorrowed { what: what.to_string(), span: span.clone() }.throw(&self.source);
@@ -1075,6 +1087,29 @@ impl Sema {
         self.moved.insert(what.to_string());
         if let Some(owner) = self.binding_roots.get(&root).cloned() {
             self.move_variable(&owner, span);
+        }
+    }
+
+    /// Whether `name` is `mut &self` or a `mut &` parameter, whose value belongs
+    /// to the caller but may be changed.
+    fn lent_mutably(&self, name: &str) -> bool {
+        // Globals and match bindings only borrow, a parameter doesn't
+        let parameter = name == "self" || !self.borrowed.contains(name);
+        parameter && self.scope.get(name).is_some_and(|(ty, mutable)| *mutable && (name == "self" || matches!(ty, Type::Ref(_))))
+    }
+
+    /// Panics if a field was moved out of `mut &self` or a `mut &` parameter
+    /// and didn't get a value again, the caller would get its value back empty.
+    /// Called where the function ends, at `span`.
+    fn check_given_back(&self, span: &Span) {
+        let mut missing: Vec<&String> = self.moved.iter()
+            .filter(|path| path.contains('.') && self.lent_mutably(path_root(path)))
+            .collect();
+        missing.sort();
+        if let Some(path) = missing.first() {
+            diagnostic::throw(
+                format!("'{}' was moved out and the function ends before it gets a value again, assign `{} = ...` first", path, path),
+                Some(span.clone()), &self.source);
         }
     }
 
@@ -1476,7 +1511,7 @@ impl Sema {
         // Errors in the code being probed count, not in what it uses, like std's `Vector<V>`
         let sources: Vec<String> = types.iter().map(|name| &self.generic_types[name])
             .chain(functions.iter().map(|name| &self.generic_functions[name]))
-            .map(|generic| generic.source.clone())
+            .map(|generic| generic.source.to_string())
             .collect();
 
         let mut probe = self.clone();
@@ -1614,9 +1649,10 @@ impl Sema {
         self.type_subst = snapshot.type_subst;
         self.module = snapshot.module;
         self.source = snapshot.source;
-        self.imported_modules = snapshot.imports.imported_modules;
-        self.aliases = snapshot.imports.aliases;
-        self.ambiguous = snapshot.imports.ambiguous;
+        let imports = Rc::unwrap_or_clone(snapshot.imports);
+        self.imported_modules = imports.imported_modules;
+        self.aliases = imports.aliases;
+        self.ambiguous = imports.ambiguous;
         None
     }
 
@@ -1701,7 +1737,7 @@ impl Sema {
                         if !type_params.is_empty() =>
                     {
                         self.generic_types.insert(name.clone(), GenericDecl {
-                            decl: decl.clone(),
+                            decl: Rc::new(decl.clone()),
                             module: self.module.clone(),
                             source: self.source.clone(),
                             imports: self.imports(),
@@ -1854,7 +1890,7 @@ impl Sema {
     /// `decl` as a template for its instances, checked later in the current module.
     fn template(&self, decl: &Declaration) -> GenericDecl {
         GenericDecl {
-            decl: decl.clone(),
+            decl: Rc::new(decl.clone()),
             module: self.module.clone(),
             source: self.source.clone(),
             imports: self.imports(),
@@ -2130,7 +2166,7 @@ impl Sema {
             )
         }
         let generic = self.generic_impls[index].clone();
-        let mut decl = generic.decl.clone();
+        let mut decl = Declaration::clone(&generic.decl);
         let DeclarationKind::Impl { type_params, target, .. } = &mut decl.kind else { return };
 
         // `VectorIter<T>` against the instance `VectorIter<int32>` gives `T = int32`
@@ -2724,7 +2760,7 @@ impl Sema {
             None => name.clone(),
         };
         self.generic_functions.insert(key, GenericDecl {
-            decl: decl.clone(),
+            decl: Rc::new(decl.clone()),
             module: self.module.clone(),
             source: self.source.clone(),
             imports: self.imports(),
@@ -2844,7 +2880,7 @@ impl Sema {
             return instance;
         }
 
-        let mut decl = generic.decl.clone();
+        let mut decl = Declaration::clone(&generic.decl);
         let module = generic.module.clone();
         self.in_template_context(subst, generic, |sema| {
             let DeclarationKind::Function { type_params, params, return_type, mangled, visibility, .. } = &mut decl.kind else {
@@ -3042,8 +3078,8 @@ impl Sema {
     }
 
     /// What the current module imports, for checking its generics' instances later.
-    fn imports(&self) -> Imports {
-        Imports { imported_modules: self.imported_modules.clone(), aliases: self.aliases.clone(), ambiguous: self.ambiguous.clone() }
+    fn imports(&self) -> Rc<Imports> {
+        Rc::new(Imports { imported_modules: self.imported_modules.clone(), aliases: self.aliases.clone(), ambiguous: self.ambiguous.clone() })
     }
 
     /// Returns the instance of the generic class or enum `name` for the type
@@ -3098,7 +3134,7 @@ impl Sema {
             return ty;
         }
 
-        let mut decl = generic.decl.clone();
+        let mut decl = Declaration::clone(&generic.decl);
         match &mut decl.kind {
             DeclarationKind::Class { name: class_name, type_params, methods, .. } => {
                 *class_name = instance.clone();
@@ -3162,7 +3198,7 @@ impl Sema {
     /// Panics if a method body contains an error.
     fn check_type_instance(&mut self, pending: PendingInstance) {
         let PendingInstance { mut decl, subst, module, source, imports } = pending;
-        let template = GenericDecl { decl: decl.clone(), module, source, imports, class: None, outer_subst: HashMap::new() };
+        let template = GenericDecl { decl: Rc::new(decl.clone()), module, source, imports, class: None, outer_subst: HashMap::new() };
         // A class's or enum's methods are only checked once something calls them, impls fully
         let name = match &decl.kind {
             DeclarationKind::Class { name, .. } | DeclarationKind::Enum { name, .. } => Some(name.clone()),
@@ -3252,7 +3288,7 @@ impl Sema {
                     message: format!("{} of '{}' can't be used, its code doesn't work for these types, see the error in it",
                         what, crate::analysis::show_type(&Type::Class(class))),
                     span: Some(span),
-                    source,
+                    source: source.to_string(),
                     file: None,
                 });
             }
@@ -3438,7 +3474,7 @@ impl Sema {
                 let cur = self.current_return_type.clone().unwrap_or(Type::INT32);
                 // `return;` gives the empty value `()`, in a function without a value it gives nothing
                 let bare = matches!(&expr.kind, ExprKind::Tuple(values) if values.is_empty());
-                if bare && cur == Type::Void {
+                let ty = if bare && cur == Type::Void {
                     expr.ty = Type::Void;
                     Type::Void
                 } else if cur == Type::Unknown {
@@ -3463,7 +3499,9 @@ impl Sema {
                         SemanticError::TypeMismatch { lhs: ret, rhs: cur , span: expr.span.clone(), context: "function return type" }.throw(&self.source);
                     }
                     ret
-                }
+                };
+                self.check_given_back(&stmt_span);
+                ty
             },
             StmtKind::Declaration(decl) => self.check_decl(decl),
             StmtKind::Instantiation { name, typedef, value, mutable } => {
@@ -4572,6 +4610,10 @@ impl Sema {
                 // Through a reference to a `Unique` or `Shared`, like `b.get(0).x`, the fields
                 // are those of the value it holds
                 let mut recv_ty = recv_ty;
+                // `d.name` for a `d: &&Decl`, like one a `HashMap<String, &Decl>` gives
+                if collapse_refs(object) {
+                    recv_ty = object.ty.clone();
+                }
                 if matches!(&recv_ty, Type::Ref(inner) if matches!(inner.as_ref(), Type::Unique(_) | Type::Shared(_))) {
                     self.get_heap_value(object);
                     recv_ty = object.ty.clone();
@@ -5453,10 +5495,15 @@ impl Sema {
         let ty = match &object.kind {
             ExprKind::Identifier(name) => self.use_variable(name, &object.span),
             // Like `a.b` in `a.b.c` or `a.b.len()`, only read
-            _ => return self.check_borrowed(object, None),
+            _ => {
+                self.check_borrowed(object, None);
+                collapse_refs(object);
+                return object.ty.clone();
+            }
         };
-        object.ty = ty.clone();
-        ty
+        object.ty = ty;
+        collapse_refs(object);
+        object.ty.clone()
     }
 
     /// Resolves which function a call refers to.
@@ -6418,6 +6465,10 @@ impl Sema {
                 }
                 if let Some(stmts) = body {
                     self.check_stmts(stmts);
+                    if !returns_always(stmts) {
+                        let end = stmts.last().map(|stmt| stmt.span.clone()).unwrap_or_else(|| decl.span.clone());
+                        self.check_given_back(&end);
+                    }
                 }
                 // A function giving a value has to give one on every way through it. A
                 // constructor gives its object by itself
@@ -6774,9 +6825,11 @@ fn contains_type_param(ty: &Type) -> bool {
 /// `subst`, like `max<int32>` or `Box<Point,String>`.
 fn instance_name(name: &str, type_params: &[TypeParam], subst: &HashMap<String, Type>) -> String {
     let args: Vec<String> = type_params.iter()
-        .map(|p| {
-            let ty = &subst[&p.name];
-            ty.class_name().filter(|_| !matches!(ty, Type::Ref(_))).unwrap_or_else(|| ty.to_string())
+        // A class by its name. Everything else in full, so `Option<Unique<Expr>>`
+        // and `Option<Expr>` are different instances
+        .map(|p| match &subst[&p.name] {
+            Type::Class(name) | Type::Enum(name) => name.clone(),
+            other => other.to_string(),
         })
         .collect();
     format!("{}<{}>", name, args.join(","))
@@ -6917,6 +6970,7 @@ fn place_name(expr: &Expr) -> String {
         ExprKind::Identifier(name) => name.clone(),
         ExprKind::FieldAccess { object, field } => format!("{}.{}", place_name(object), field),
         ExprKind::Index { object, .. } => format!("{}[..]", place_name(object)),
+        ExprKind::Deref(inner) => place_name(inner),
         _ => "value".to_string(),
     }
 }
@@ -6956,6 +7010,34 @@ fn borrows_temporary(expr: &Expr) -> bool {
         ExprKind::Kept(_) => false,
         _ => !matches!(expr.ty, Type::Ref(_)),
     }
+}
+
+/// Whether the place `expr` is reached through a [`collapse_refs`] deref,
+/// like `d.name` of a `d: &&Decl`.
+fn through_deref(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Deref(_) => true,
+        ExprKind::FieldAccess { object, .. } | ExprKind::Index { object, .. } => through_deref(object),
+        _ => false,
+    }
+}
+
+/// Makes `expr`, a reference to a reference like a `&&Decl`, a single
+/// reference by loading the inner ones, so fields and methods work on it.
+/// Returns whether it changed anything.
+fn collapse_refs(expr: &mut Expr) -> bool {
+    let mut changed = false;
+    while let Type::Ref(inner) = &expr.ty {
+        if !matches!(inner.as_ref(), Type::Ref(_)) {
+            break;
+        }
+        let ty = (**inner).clone();
+        let span = expr.span.clone();
+        let reference = std::mem::replace(expr, Expr::new(ExprKind::Boolean(false), span.clone()));
+        *expr = Expr { kind: ExprKind::Deref(Box::new(reference)), span, ty };
+        changed = true;
+    }
+    changed
 }
 
 fn root_variable(expr: &Expr) -> Option<&str> {

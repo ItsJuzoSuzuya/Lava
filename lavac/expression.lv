@@ -18,7 +18,7 @@ pub class Expression {
   pub span: Span;
   pub ty: type::Type;
 
-  pub func codegen_value(&self, ctx: &CodegenContext) -> Option<LLVMValueRef> {
+  pub func codegen_value(&self, mut ctx: &CodegenContext) -> Option<LLVMValueRef> {
     match self.kind {
       ExprKind::Array(values) => {
         mut llvm_values = Vector<LLVMValueRef>();
@@ -71,11 +71,11 @@ pub class Expression {
         ctx.builder.build_conditional_branch(condition, then_bb, else_bb);
 
         ctx.builder.position_at_end(then_bb);
-        if_case.codegen_into_bb(ctx, merge_bb);
+        if_case.codegen_branch(ctx, merge_bb);
 
         ctx.builder.position_at_end(else_bb);
         if else_case is Some(block) 
-          block.codegen_into_bb(ctx, merge_bb);
+          block.codegen_branch(ctx, merge_bb);
         else 
           ctx.builder.build_br(merge_bb);
 
@@ -87,7 +87,12 @@ pub class Expression {
         return ctx.load_variable(name) ?? return None;
       },
 
-      ExprKind::MethodCall(obj, function, args) => {
+      ExprKind::FunctionCall(method, _, args) => {
+        mut values = Vector<LLVMValueRef>();
+        for arg in args {
+          values.push(arg.codegen_value(ctx) ?? return None);
+        }
+        return ctx.call_fn(method.as_string(), &values);
       }
 
       ExprKind::Error => return None,
@@ -181,9 +186,9 @@ pub enum ExprKind {
   }
 
   Identifier => String,
-  MethodCall => {
-    receiver: Unique<Expression>,
+  FunctionCall => {
     method: Token,
+    receiver: Option<Unique<Expression>>,
     args: Vector<Expression>
   },
 
@@ -212,7 +217,9 @@ impl Print for ExprKind {
       ExprKind::If(condition, if_then, if_else) => ""
 
       ExprKind::Identifier(id) => id
-      ExprKind::MethodCall(obj, function, args) => obj.kind.to_string() + "." + function.kind.to_string() 
+      ExprKind::FunctionCall(function, receiver, _) => receiver is Some(rec) 
+        ? rec.kind.to_string() + "." + function.kind.to_string() 
+        : function.kind.to_string()
 
       ExprKind::Error => "ERROR"
     }
@@ -225,13 +232,20 @@ pub class Block {
   /// if there's none, like for `{ return x; }`.
   pub value: Option<Expression>;
 
-  pub func codegen_into_bb(&self, ctx: &CodegenContext, into_bb: BasicBlock) {
+  pub func codegen_body(&self, ctx: &CodegenContext) -> Option<LLVMValueRef> {
     for stmt in self.stmts {
       stmt.codegen(ctx);
     }
+
     if self.value is Some(value) 
-      value.codegen(ctx);
+      return value.codegen(ctx);
+
+    return None;
+  }
+
+  pub func codegen_branch(&self, ctx: &CodegenContext, next: BasicBlock) {
+    self.codegen_body(ctx);
     if !ctx.builder.get_insert_block().has_terminator() 
-      ctx.builder.build_br(into_bb);
+      ctx.builder.build_br(next);
   }
 }

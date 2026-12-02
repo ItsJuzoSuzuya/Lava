@@ -5,55 +5,7 @@ import std::string::{Print};
 import expression;
 import diagnostic;
 import std::result::{Result};
-
-pub enum TypeAnnotation {
-  Array => { element: Unique<TypeAnnotation>, length: Expression }
-  Boolean,
-  Int8,
-  Int16,
-  Int24,
-  Int32,
-  Int64,
-  UInt8,
-  UInt16,
-  UInt24,
-  UInt32,
-  UInt64,
-  Named => String,
-
-  pub func resolve(&self) -> Result<Type, SemanticError> {
-    match self {
-      TypeAnnotation::Array(elem, length) => {
-        let elem_ty = match elem.resolve() {
-          Ok(ty) => ty
-          Err(err) => return Err(err)
-        };
-        match length.eval_const() {
-          Ok(n) => {
-            if n >= 0 && n <= uint32::MAX
-              return Type::Array(shared(elem_ty), n as uint32);
-
-            return Err(SemanticError::IntUnfit(n.to_string(), Type::Int(32, false), length.span));
-          }
-          Err(e) => return Err(e)
-        }
-      }
-      TypeAnnotation::Boolean => Type::Boolean
-      TypeAnnotation::Int8  => Type::Int(8, true)
-      TypeAnnotation::Int16 => Type::Int(16, true)
-      TypeAnnotation::Int24 => Type::Int(24, true)
-      TypeAnnotation::Int32 => Type::Int(32, true)
-      TypeAnnotation::Int64 => Type::Int(64, true)
-      TypeAnnotation::UInt8  => Type::Int(8, false)
-      TypeAnnotation::UInt16 => Type::Int(16, false)
-      TypeAnnotation::UInt24 => Type::Int(24, false)
-      TypeAnnotation::UInt32 => Type::Int(32, false)
-      TypeAnnotation::UInt64 => Type::Int(64, false)
-      TypeAnnotation::Named(def) => Type::Class(def)
-
-    }
-  }
-}
+import span;
 
 pub enum Type {
   Array => {

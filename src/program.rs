@@ -1,9 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, rc::Rc};
 
 use inkwell::context::Context;
 
 use crate::{codegen_ctx::CodegenContext, declaration::{Declaration, DeclarationKind, ExternItem}, diagnostic::{self, CompileError},
-    expression::{Expr, ExprKind}, module::ModuleGraph, parser::{self, Parser}, sema::{Phase, Sema}, statement::{Stmt, StmtKind}, traits::codegen::{Codegen, Declare},
+    expression::{Expr, ExprKind}, module::{Module, ModuleGraph}, parser::{self, Parser}, sema::{Phase, Sema}, statement::{Stmt, StmtKind}, traits::codegen::{Codegen, Declare},
     r#type::Type};
 
 /// A module after parsing and checking its semantics.
@@ -33,6 +33,44 @@ pub struct CheckedModule {
 /// Returns the modules with every error found in them. Checking goes on
 /// after a semantic error.
 pub fn check_modules(graph: &ModuleGraph) -> (Vec<CheckedModule>, Vec<CompileError>) {
+    check_modules_cached(graph, &mut ParseCache::default())
+}
+
+/// The parsed statements of modules, kept between checks like in the
+/// language server, so a check only parses the files that changed.
+#[derive(Default)]
+pub struct ParseCache {
+    /// By the module's path: its name, whether it's the main file, its
+    /// source and what parsing it gave.
+    modules: HashMap<PathBuf, (String, bool, String, Result<Vec<Stmt>, CompileError>)>,
+}
+
+impl ParseCache {
+    /// The statements of `module`, parsed now or the last time it had the same source.
+    fn parse(&mut self, module: &Module) -> Result<Vec<Stmt>, CompileError> {
+        if let Some((name, root, source, parsed)) = self.modules.get(&module.path) {
+            if *name == module.name && *root == module.root && *source == module.source {
+                return parsed.clone();
+            }
+        }
+        let parsed = diagnostic::catch(|| Parser::with_renames(module.source.clone(), module.renames()).parse_file())
+            .map(|mut stmts| {
+                parser::desugar_inherent_impls(&mut stmts, &module.name);
+                stmts
+            });
+        self.modules.insert(module.path.clone(), (module.name.clone(), module.root, module.source.clone(), parsed.clone()));
+        parsed
+    }
+
+    /// Forgets the modules not in `paths`, like files that were closed.
+    pub fn retain(&mut self, paths: &HashSet<PathBuf>) {
+        self.modules.retain(|path, _| paths.contains(path));
+    }
+}
+
+/// [`check_modules`], parsing only the modules whose source changed since
+/// they were put into `cache`.
+pub fn check_modules_cached(graph: &ModuleGraph, cache: &mut ParseCache) -> (Vec<CheckedModule>, Vec<CompileError>) {
     // Shared across modules, so declarations of other modules stay known
     let mut sema = Sema::new();
     // The program's own modules' names get the module's name, like `llvm::Module`. The main file's don't
@@ -45,11 +83,8 @@ pub fn check_modules(graph: &ModuleGraph) -> (Vec<CheckedModule>, Vec<CompileErr
 
     let mut asts: Vec<Vec<Stmt>> = Vec::new();
     for module in &graph.modules {
-        match diagnostic::catch(|| Parser::with_renames(module.source.clone(), module.renames()).parse_file()) {
-            Ok(mut stmts) => {
-                parser::desugar_inherent_impls(&mut stmts, &module.name);
-                asts.push(stmts);
-            }
+        match cache.parse(module) {
+            Ok(stmts) => asts.push(stmts),
             Err(error) => errors.push(locate(error, &module.path, graph)),
         }
     }
@@ -58,6 +93,8 @@ pub fn check_modules(graph: &ModuleGraph) -> (Vec<CheckedModule>, Vec<CompileErr
     }
 
     let own_stmts: Vec<usize> = asts.iter().map(Vec::len).collect();
+    // Shared with sema, which keeps the source of every module for its errors
+    let sources: Vec<Rc<str>> = graph.modules.iter().map(|m| Rc::from(m.source.as_str())).collect();
     let mut module_errors: Vec<Vec<CompileError>> = vec![Vec::new(); graph.modules.len()];
     let mut instances: Vec<Vec<Declaration>> = vec![Vec::new(); graph.modules.len()];
     // A module whose checking stopped with an error isn't checked any further
@@ -67,7 +104,7 @@ pub fn check_modules(graph: &ModuleGraph) -> (Vec<CheckedModule>, Vec<CompileErr
             if !checked[i] {
                 continue;
             }
-            sema.enter_module(module.name.clone(), module.source.clone(), &module.imports);
+            sema.enter_module(module.name.clone(), sources[i].clone(), &module.imports);
             // The program's main file is last, its `main` runs after its top-level code
             let is_root = i + 1 == graph.modules.len();
             let stmts = &mut asts[i];

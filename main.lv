@@ -1,7 +1,10 @@
-mut x: int32 = 20;
-let y: uint8[2] = [1,2];
-y.len();
-let n: int8 = -5;
-print(n);
+let a = 20;
 
+func add(a: int32, b: int32) -> int32 {
+  a + b
+}
+
+add(2,1);
+
+return 1;
 

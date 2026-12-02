@@ -463,6 +463,9 @@ fn completion_on_pattern_bindings() {
         MAIN,
     );
     client.change(&main, 2, &source);
+    // Checked before typing goes on, changes coming in together are only checked together.
+    // The binding `other` is declared on the line being typed, completing it needs this check
+    client.diagnostics(&main);
     let is_line = source.lines().position(|l| l.contains("found.double")).unwrap() as u64;
     let match_line = source.lines().position(|l| l.contains("other.double")).unwrap() as u64;
 
@@ -626,6 +629,40 @@ fn impl_blocks_in_symbols_and_completion() {
     client.change(&main, 3, &format!("{}s.", source));
     let items = client.result("textDocument/completion", at(&main, line, 2));
     assert!(items.as_array().unwrap().iter().any(|i| i["label"] == "shout"), "{}", items);
+
+    stop(client, dir);
+}
+
+#[test]
+fn enum_variants_show_their_value_names() {
+    let (mut client, dir, main, _) = started("variant_names");
+    let source = "import std::option::{Option};\n\
+        enum Shape {\n  Circle => { radius: int32 },\n  Rect => { width: int32, height: int32 },\n  Pair => (int32, bool),\n  Point,\n}\n\
+        let s = Shape::Rect(2, 3);\nlet o: Option<int32> = Option::Some(4);\nprint(s.tag);\n";
+    client.change(&main, 2, source);
+    let hover = |client: &mut Client, line, character| {
+        let result = client.result("textDocument/hover", at(&main, line, character));
+        result["contents"]["value"].as_str().unwrap_or("").to_string()
+    };
+
+    // Where it's declared and where it's used
+    assert!(hover(&mut client, 3, 3).contains("Shape::Rect => { width: int32, height: int32 }"), "{}", hover(&mut client, 3, 3));
+    assert!(hover(&mut client, 7, 16).contains("Shape::Rect => { width: int32, height: int32 }"), "{}", hover(&mut client, 7, 16));
+    assert!(hover(&mut client, 4, 3).contains("Shape::Pair => (int32, bool)"));
+    // `Some` of `Option::Some(4)`, not the enum `Option` in front of it
+    assert!(hover(&mut client, 8, 32).contains("Option::Some => T"), "{}", hover(&mut client, 8, 32));
+    assert!(hover(&mut client, 8, 24).contains("enum Option<T>"));
+
+    let help = client.result("textDocument/signatureHelp", at(&main, 7, 23));
+    let parameters: Vec<&str> = help["signatures"][0]["parameters"].as_array().unwrap().iter().map(|p| p["label"].as_str().unwrap()).collect();
+    assert_eq!(parameters, ["width: int32", "height: int32"]);
+    assert_eq!(help["activeParameter"], 1);
+
+    let typed = source.replace("print(s.tag);", "let t = Shape::");
+    client.change(&main, 3, &typed);
+    let items = client.result("textDocument/completion", at(&main, 9, 15));
+    let circle = items.as_array().unwrap().iter().find(|i| i["label"] == "Circle").expect("Circle is completed");
+    assert_eq!(circle["detail"], "Shape::Circle => { radius: int32 }");
 
     stop(client, dir);
 }

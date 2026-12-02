@@ -179,3 +179,52 @@ print(capacity(b.get(1)));
 --- output
 3
 3
+
+=== fields and methods through a reference to a reference
+import std::hashmap::{HashMap};
+import std::vector::{Vector};
+enum Kind { Function => Vector<int32>, Other }
+class Decl {
+  pub name: String = name;
+  pub kind: Kind = kind;
+  Constructor(name: String, kind: Kind);
+  pub func describe(&self) -> String { return "decl " + self.name; }
+}
+mut args = Vector<int32>();
+args.push(1);
+args.push(2);
+let f = Decl("f", Kind::Function(args));
+let o = Decl("o", Kind::Other);
+mut decls = HashMap<String, &Decl>();
+decls.set("f", &f);
+decls.set("o", &o);
+func show(decls: &HashMap<String, &Decl>, name: String) {
+  match decls.get(name) {
+    Some(d) => {
+      print(d.describe());
+      print(d.kind is Kind::Function(args) ? args.len() : 0);
+    }
+    None => ()
+  }
+}
+show(&decls, "f");
+show(&decls, "o");
+--- output
+decl f
+2
+decl o
+0
+
+=== can't move out through a reference to a reference
+import std::hashmap::{HashMap};
+class Box { pub data: Buffer<int32> = Buffer<int32>(1); Constructor(); }
+class Decl { pub b: Box = Box(); Constructor(); }
+let d = Decl();
+mut decls = HashMap<String, &Decl>();
+decls.set("d", &d);
+match decls.get("d") {
+  Some(x) => { let stolen = x.b; }
+  None => ()
+}
+--- error
+can't move out of 'x.b'

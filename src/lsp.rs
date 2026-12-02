@@ -11,27 +11,41 @@
 //! rename, completion, signature help, document and workspace symbols and
 //! quick fixes for lint warnings.
 
-use std::{collections::{HashMap, HashSet}, io::{self, BufRead, Write}, path::{Path, PathBuf}, process::ExitCode};
+use std::{cell::RefCell, collections::{HashMap, HashSet}, io::{self, BufRead, Write}, path::{Path, PathBuf}, process::ExitCode, sync::mpsc};
 
 use serde_json::{Value, json};
 
 use crate::{analysis::{DefKind, Index, RefKind, show_type, template_name}, declaration::{DeclarationKind, ExternItem, Visibility},
-    diagnostic::{self, CompileError}, lint::{self, Warning}, module::{self, ModuleGraph}, parser::Parser, program::check_modules,
+    diagnostic::{self, CompileError}, lint::{self, Warning}, module::{self, ModuleGraph}, parser::Parser, program::{ParseCache, check_modules_cached},
     span::Span, statement::StmtKind, r#type::Type};
 
 /// Runs the server until the client sends `exit`.
 pub fn run() -> ExitCode {
     // Errors are reported as diagnostics, nothing may be printed to stdout
     diagnostic::silence_panics();
-    let stdin = io::stdin();
-    let mut input = stdin.lock();
-    let mut server = Server::default();
+    // Messages are read on a thread of their own, so the changes typed while a
+    // check runs are all there once it's done, and are checked together
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut input = stdin.lock();
+        while let Some(message) = read_message(&mut input) {
+            if sender.send(message).is_err() {
+                break;
+            }
+        }
+    });
 
-    while let Some(message) = read_message(&mut input) {
+    let mut server = Server::default();
+    while let Ok(message) = receiver.recv() {
         server.handle(message);
+        while let (None, Ok(message)) = (server.exit_code, receiver.try_recv()) {
+            server.handle(message);
+        }
         if let Some(code) = server.exit_code {
             return ExitCode::from(code);
         }
+        server.check_changed();
     }
     ExitCode::SUCCESS
 }
@@ -91,6 +105,10 @@ struct Server {
     fallbacks: Vec<Analysis>,
     /// Files that got diagnostics, to clear them once they're fixed.
     published: HashSet<PathBuf>,
+    /// Files changed since the last check, in the order they changed.
+    changed: Vec<PathBuf>,
+    /// Parsed files, so a check only parses the ones that changed.
+    parse_cache: RefCell<ParseCache>,
     shutdown: bool,
     exit_code: Option<u8>,
 }
@@ -108,6 +126,8 @@ impl Server {
         if method.is_empty() {
             return; // a response to something the server never asks
         }
+        // Answers are about the text as it is now
+        self.check_changed();
 
         let result = diagnostic::catch(|| self.request(&method, &params));
         let response = match result {
@@ -124,7 +144,7 @@ impl Server {
                 let Some(path) = uri_path(&params["textDocument"]["uri"]) else { return };
                 let text = params["textDocument"]["text"].as_str().unwrap_or("").to_string();
                 self.documents.insert(path.clone(), text);
-                self.changed(&path);
+                self.mark_changed(path);
             }
             "textDocument/didChange" => {
                 let Some(path) = uri_path(&params["textDocument"]["uri"]) else { return };
@@ -132,17 +152,14 @@ impl Server {
                 if let Some(text) = params["contentChanges"].as_array().and_then(|c| c.last()).and_then(|c| c["text"].as_str()) {
                     self.documents.insert(path.clone(), text.to_string());
                 }
-                self.changed(&path);
+                self.mark_changed(path);
             }
-            "textDocument/didSave" => {
-                if let Some(path) = uri_path(&params["textDocument"]["uri"]) {
-                    self.changed(&path);
-                }
-            }
+            // The saved text is the one checked already, the editor sent it with its changes
+            "textDocument/didSave" => {}
             "textDocument/didClose" => {
                 if let Some(path) = uri_path(&params["textDocument"]["uri"]) {
                     self.documents.remove(&path);
-                    self.changed(&path);
+                    self.mark_changed(path);
                 }
             }
             "exit" => self.exit_code = Some(if self.shutdown { 0 } else { 1 }),
@@ -190,29 +207,49 @@ impl Server {
 
     // --- Checking ---
 
-    /// Re-checks every program `path` belongs to and publishes the diagnostics.
-    fn changed(&mut self, path: &Path) {
-        let mut roots: Vec<PathBuf> = self.analyses.iter()
-            .filter(|a| a.contains(path))
-            .map(|a| a.root.clone())
-            .collect();
-        let root = self.root_for(path);
-        if !roots.contains(&root) {
-            roots.push(root);
+    /// Remembers that `path` changed, it's checked before the next answer or
+    /// once no more messages are waiting.
+    fn mark_changed(&mut self, path: PathBuf) {
+        if !self.changed.contains(&path) {
+            self.changed.push(path);
+        }
+    }
+
+    /// Re-checks every program a changed file belongs to, each once however
+    /// many of its files changed, and publishes the diagnostics.
+    fn check_changed(&mut self) {
+        if self.changed.is_empty() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.changed);
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for path in &paths {
+            let belongs = self.analyses.iter().filter(|a| a.contains(path)).map(|a| a.root.clone());
+            for root in belongs.chain([self.root_for(path)]) {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
         }
 
-        for root in roots {
-            let analysis = self.analyze(&root);
-            // A file not imported from `main.lv` is a program of its own
-            if !analysis.contains(path) && root != path {
-                let own = self.analyze(path);
-                self.store(own);
+        let mut checked: Vec<Analysis> = roots.iter().map(|root| self.analyze(root)).collect();
+        // An open file not imported from `main.lv` is a program of its own
+        for path in &paths {
+            let alone = self.documents.contains_key(path) && !roots.contains(path) && !checked.iter().any(|a| a.contains(path));
+            if alone {
+                checked.push(self.analyze(path));
             }
+        }
+        for analysis in checked {
             self.store(analysis);
         }
         // Programs that no open file belongs to anymore aren't needed
         let documents = &self.documents;
         self.analyses.retain(|a| documents.keys().any(|d| a.contains(d)));
+        let files: HashSet<PathBuf> = self.analyses.iter().chain(&self.fallbacks)
+            .flat_map(|a| a.index.files.iter().map(|f| f.path.clone()))
+            .collect();
+        self.parse_cache.borrow_mut().retain(&files);
         self.publish();
     }
 
@@ -257,7 +294,7 @@ impl Server {
                     break (ModuleGraph::empty(), vec![]);
                 }
             };
-            let (modules, mut found) = check_modules(&graph);
+            let (modules, mut found) = check_modules_cached(&graph, &mut self.parse_cache.borrow_mut());
             // Checking stops at a syntax error, it's the last one
             let syntax_error = found.last().is_some_and(|error| {
                 error.file.as_ref().is_some_and(|file| !modules.iter().any(|m| &m.path == file))
@@ -355,9 +392,7 @@ impl Server {
         let mut seen: HashSet<(PathBuf, usize, usize, String)> = HashSet::new();
 
         for analysis in &self.analyses {
-            for file in &analysis.index.files {
-                by_file.entry(file.path.clone()).or_default();
-            }
+            // A file without diagnostics only gets them to clear its earlier ones, see below
             for error in &analysis.errors {
                 let path = error.file.clone().unwrap_or_else(|| analysis.root.clone());
                 let text = self.text_of(&path);
@@ -1416,17 +1451,34 @@ fn type_owner(ty: &Type) -> Option<String> {
     }
 }
 
-/// The parameters in a signature like `func f(a: int32, b: T) -> T`.
+/// The parameters in a signature like `func f(a: int32, b: T) -> T`, or the
+/// values of an enum variant like `Shape::Rect => { width: int32, height: int32 }`,
+/// `Shape::Pair => (int32, int32)` or `Shape::Circle => int32`.
 fn signature_params(signature: &str) -> Vec<String> {
-    let Some(open) = signature.find('(') else { return vec![] };
+    let (open, close) = match signature.split_once(" => ") {
+        Some((before, payload)) => {
+            let at = before.len() + " => ".len();
+            match payload.chars().next() {
+                Some('{') => (at, '}'),
+                Some('(') => (at, ')'),
+                _ => return vec![payload.trim().to_string()],
+            }
+        }
+        None => match signature.find('(') {
+            Some(open) => (open, ')'),
+            None => return vec![],
+        },
+    };
     let mut depth = 0;
     let mut params = Vec::new();
     let mut current = String::new();
     for c in signature[open + 1..].chars() {
         match c {
-            '(' | '<' => { depth += 1; current.push(c); }
-            ')' if depth == 0 => break,
-            ')' | '>' => { depth -= 1; current.push(c); }
+            c if c == close && depth == 0 => break,
+            '(' | '<' | '{' => { depth += 1; current.push(c); }
+            // The `>` of a `->` in a function type closes nothing
+            '>' if current.ends_with('-') => current.push(c),
+            ')' | '>' | '}' => { depth -= 1; current.push(c); }
             ',' if depth == 0 => { params.push(current.trim().to_string()); current.clear(); }
             _ => current.push(c),
         }

@@ -271,6 +271,21 @@ pub fn show_type(ty: &Type) -> String {
     }
 }
 
+/// The enum variant `variant` with the payload `ty` as it's declared, like
+/// `Point`, `Circle => int32` or, with the names of `field_names`,
+/// `Rect => { width: int32, height: int32 }`.
+pub fn show_variant(variant: &str, ty: &Type, field_names: &[(String, Vec<String>)]) -> String {
+    if let Some((_, names)) = field_names.iter().find(|(v, _)| v == variant) {
+        let types: Vec<Type> = match ty {
+            Type::Tuple(types) if names.len() > 1 => types.clone(),
+            other => vec![other.clone()],
+        };
+        let shown: Vec<String> = names.iter().zip(&types).map(|(n, t)| format!("{}: {}", n, show_type(t))).collect();
+        return format!("{} => {{ {} }}", variant, shown.join(", "));
+    }
+    if *ty == Type::Void { variant.to_string() } else { format!("{} => {}", variant, show_type(ty)) }
+}
+
 /// `params` as they're written in a declaration.
 fn show_params(params: &[Param]) -> String {
     params.iter().map(|p| {
@@ -556,18 +571,7 @@ impl Index {
                 let span = self.name_after(file, &decl.span, name);
                 let mut def = Def::new(name, DefKind::Enum, Some(file), span);
                 let variants: Vec<String> = fields.iter()
-                    .map(|(v, _, ty, _)| {
-                        // `Binary => { lhs: Expr, rhs: Expr }` shows its fields by name
-                        if let Some((_, names)) = field_names.iter().find(|(variant, _)| variant == v) {
-                            let types: Vec<Type> = match ty {
-                                Type::Tuple(types) if names.len() > 1 => types.clone(),
-                                other => vec![other.clone()],
-                            };
-                            let shown: Vec<String> = names.iter().zip(&types).map(|(n, t)| format!("{}: {}", n, show_type(t))).collect();
-                            return format!("    {} => {{ {} }}", v, shown.join(", "));
-                        }
-                        if *ty == Type::Void { format!("    {}", v) } else { format!("    {} => {}", v, show_type(ty)) }
-                    })
+                    .map(|(v, _, ty, _)| format!("    {}", show_variant(v, ty, field_names)))
                     .collect();
                 def.signature = format!("{}enum {}{} {{\n{}\n}}", if public { "pub " } else { "" }, name, show_type_params(type_params), variants.join(",\n"));
                 def.ty = Type::Enum(name.clone());
@@ -584,11 +588,7 @@ impl Index {
                         self.files[file].word_before(ty_span, variant).unwrap_or(ty_span.clone())
                     };
                     let mut def = Def::new(variant, DefKind::Variant, Some(file), span);
-                    def.signature = if *ty == Type::Void {
-                        format!("{}::{}", name, variant)
-                    } else {
-                        format!("{}::{} => {}", name, variant, show_type(ty))
-                    };
+                    def.signature = format!("{}::{}", name, show_variant(variant, ty, field_names));
                     def.ty = ty.clone();
                     def.container = Some(enum_def);
                     def.public = true;
@@ -1000,12 +1000,12 @@ impl<'a> Walker<'a> {
             Type::Ref(inner) | Type::Unique(inner) | Type::Shared(inner) => return self.type_ref(inner, span),
             _ => return,
         };
-        if !self.index.files[self.file].has_word(span, &name) {
-            return;
-        }
+        // Written like `Option`, for `option::Option`
+        let Some(spelling) = self.index.files[self.file].spelling_at(span, &name) else { return };
+        let len = spelling.chars().count();
         let def = self.index.key(&format!("class:{}", name)).or_else(|| self.index.key(&format!("enum:{}", name)));
         if let Some(def) = def {
-            self.reference(Span { len: name.chars().count(), ..span.clone() }, def, RefKind::Read);
+            self.reference(Span { len, ..span.clone() }, def, RefKind::Read);
         }
     }
 
@@ -1410,6 +1410,17 @@ impl<'a> Walker<'a> {
                     self.reference(expr.span.clone(), def, RefKind::Read);
                 }
             }
+            // `Shape::Rect(2, 3)`, which sema makes a call of the variant's constructor `Shape__Rect`
+            ExprKind::FunctionCall { name, params, receiver: None, mangled: Some(mangled), .. }
+                if mangled.strip_prefix(name.as_str()).and_then(|rest| rest.strip_prefix("__"))
+                    .is_some_and(|tag| self.index.key(&format!("variant:{}::{}", template_name(name), tag)).is_some()) =>
+            {
+                let tag = &mangled[name.len() + 2..];
+                self.variant_ref(expr, name, tag);
+                for param in params {
+                    self.expr(param);
+                }
+            }
             ExprKind::FunctionCall { name, params, receiver, mangled, .. } => {
                 if let Some(receiver) = receiver {
                     self.expr(receiver);
@@ -1654,8 +1665,9 @@ impl<'a> Walker<'a> {
         let file = self.file;
         let enum_name = template_name(name);
         if let Some(def) = self.index.key(&format!("enum:{}", enum_name)) {
-            if self.index.files[file].has_word(&expr.span, &enum_name) {
-                self.reference(Span { len: enum_name.chars().count(), ..expr.span.clone() }, def, RefKind::Read);
+            // Written like `Option`, for `option::Option`
+            if let Some(spelling) = self.index.files[file].spelling_at(&expr.span, &enum_name) {
+                self.reference(Span { len: spelling.chars().count(), ..expr.span.clone() }, def, RefKind::Read);
             }
         }
         if let Some(def) = self.index.key(&format!("variant:{}::{}", enum_name, tag)) {

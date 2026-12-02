@@ -7,6 +7,7 @@ import llvm;
 import std::option::{Option};
 import std::math::{exp};
 import std::vector::{Vector};
+import declaration;
 
 pub class Statement {
   pub kind: StmtKind;
@@ -20,6 +21,36 @@ impl Codegen for Statement {
         let v = val.codegen(ctx) ?? return None;
         ctx.store_variable(var, v);
         return None;
+      }
+      StmtKind::Declaration(decl) => {
+        match decl.ty {
+          DeclarationType::Function(args, return_ty) => {
+            let ty = match return_ty {
+              Some(ty) => ty.to_llvm(ctx)
+              None => ctx.context.void_type()
+            };
+            let fn_ty = ty.as_fn_type(args.map((arg) => arg.type.to_llvm(ctx)), false);
+            let fun = LLVMAddFunction(ctx.module, decl.name, fn_ty);
+
+            let outside = ctx.builder.get_insert_block();
+            let bb = ctx.context.append_basic_block(fun, "entry");
+            ctx.builder.position_at_end(bb);
+            ctx.push_scope();
+
+            mut i: uint32 = 0;
+            for arg in args {
+              ctx.declare_variable(arg.name, LLVMGetParam(fun, i), arg.type.to_llvm(ctx), false);
+              i += 1;
+            }
+
+            let value = decl.body.codegen_body(ctx);
+            if !ctx.builder.get_insert_block().has_terminator()
+                ctx.builder.build_return(value);
+
+            ctx.pop_scope();
+            ctx.builder.position_at_end(outside);
+          }
+        }
       }
       StmtKind::Instantiation(name, _, expr, is_mut) => {
         let value = expr.codegen(ctx) ?? return None;
@@ -45,9 +76,13 @@ impl Codegen for Statement {
 }
 
 pub enum StmtKind {
+  Declaration => {
+    declaration: Declaration,
+  },
+
   Instantiation => { 
     name: String,
-    ty: Option<TypeAnnotation>,
+    ty: Option<type::Type>,
     value: Expression,
     is_mut: bool
   }

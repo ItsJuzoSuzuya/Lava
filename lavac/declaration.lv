@@ -1,0 +1,28 @@
+import statement;
+import std::vector::{Vector};
+import type;
+import token;
+import expression;
+import llvm;
+import codegen_ctx;
+import std::option::{Option};
+
+pub class Declaration {
+  pub ty: DeclarationType;
+  pub name: String;
+  pub body: Block;
+}
+
+pub enum DeclarationType {
+  Function => {
+    args: Vector<FuncArg>,
+    return_ty: Option<type::Type>,
+  }
+}
+
+pub class FuncArg {
+  pub name: String;
+  pub type: type::Type;
+}
+
+

@@ -61,8 +61,15 @@ pub enum CodegenError {
 
 pub enum ParseError {
   ExpectedExpression => Token,
+  ExpectedIdentifier => Token,
+  ExpectedType => Token,
+  ExpectedIntegerLiteral => Span,
+  FeatureNotImplemented => {
+    feature: String,
+    span: Span
+  },
   InvalidBinaryOperation => Token,
-  Lex => LexError
+  Lex => LexError,
   UnexpectedEOF => Token,
   UnexpectedToken => {
     got: Token, 
@@ -72,6 +79,10 @@ pub enum ParseError {
   pub func message(&self) -> String {
     match self {
       ParseError::ExpectedExpression(token) => "Expected an expression but got '" + token.as_string() + "'"
+      ParseError::ExpectedIdentifier(token) => "Expected an identifier but got '" + token.as_string() + "'"
+      ParseError::ExpectedIntegerLiteral(_) => "Expected an integer literal"
+      ParseError::ExpectedType(token) => "Expected 'type' but got '" + token.as_string() + "'"
+      ParseError::FeatureNotImplemented(feature, _) => feature + " is not implemented yet!"
       ParseError::InvalidBinaryOperation(token) => "Provided an invalid token as operator for binary expression: " + token.kind.to_string()
       ParseError::Lex(err) => "Lexing failed: " + err.message()
       ParseError::UnexpectedEOF(_) => "Unexpected end of file" 
@@ -82,6 +93,10 @@ pub enum ParseError {
   pub func span(&self) -> Span {
     match self {
       ParseError::ExpectedExpression(token) => token.span
+      ParseError::ExpectedIdentifier(token) => token.span
+      ParseError::ExpectedIntegerLiteral(span) => span
+      ParseError::ExpectedType(token) => token.span
+      ParseError::FeatureNotImplemented(_, span) => span
       ParseError::InvalidBinaryOperation(token) => token.span
       ParseError::Lex(err) => err.span()
       ParseError::UnexpectedEOF(token) => token.span
@@ -122,6 +137,11 @@ pub enum SemanticError {
     ty: type::Type,
     span: Span
   },
+  MissingReturn => { 
+    function: String, 
+    ty: type::Type, 
+    span: Span 
+  },
   MixedSignedness => {
     expr: String,
     span: Span
@@ -142,13 +162,20 @@ pub enum SemanticError {
   },
   UndefinedFunction => {
     obj_ty: Option<type::Type>,
-    function: Token,
+    function: String,
+    span: Span,
   }
   UnknownVariable => {
     name: String,
     span: Span
   },
-  
+  WrongArgCount => {
+    function: String,
+    expected: uint64,
+    got: uint64,
+    span: Span
+  },
+
   pub func message(&self) -> String {
     match self {
       SemanticError::ArrayElementMismatch(expected, got, _) => "array element is '" + got.to_string() + "', but the first element made it '" + expected.to_string() + "'"
@@ -158,16 +185,18 @@ pub enum SemanticError {
       SemanticError::IntegerOverflow(expr, ty, _) => "'" + expr + "' overflows '" + ty.to_string() + "'"
       SemanticError::IntUnfit(value, ty, _) => "'" + value + "' doesn't fit into '" + ty.to_string() + "'"
       SemanticError::InvalidUnary(op, ty, _) => "'" + op.to_string() + "' can't be used on '" + ty.to_string() + "'"
+      SemanticError::MissingReturn(function, ty, _) => "'" + function + "' doesn't return '" + ty.to_string() + "'"
       SemanticError::MixedSignedness(expr, _) => "can't combine signed and unsigned values in '" + expr + "', convert one with 'as'"
       SemanticError::NotImplementedYet(feature, _) => feature + " not implemented yet"
       SemanticError::ReassignToImmutableVariable(var, _) => "'" + var + "' can't be changed, declare it with `mut`"
       SemanticError::TypeMismatch(type, expected, context, _) => "expected '" + expected.to_string() + "' " + context +  ", got '" + type.to_string() + "'"
-      SemanticError::UndefinedFunction(obj_ty, function) => "unknown function'" + function.as_string() + "'" + 
+      SemanticError::UndefinedFunction(obj_ty, function, _) => "unknown function '" + function + "'" + 
           (match obj_ty { 
             Some(ty) => " on " + ty.to_string() 
             None => ""})
 
       SemanticError::UnknownVariable(name, _) => "'" + name + "' is an undefined variable"
+      SemanticError::WrongArgCount(function, expected, got, _) => "'" + function + "' takes " + expected.to_string() + " arguments, but got " + got.to_string()
     }
   } 
 
@@ -180,12 +209,14 @@ pub enum SemanticError {
       SemanticError::IntUnfit(_, _, span) => span
       SemanticError::InvalidUnary(_,_,span) => span
       SemanticError::InvalidOperands(_, _, _, span) => span
+      SemanticError::MissingReturn(_, _, span) => span
       SemanticError::MixedSignedness(_,span) => span
       SemanticError::NotImplementedYet(_, span) => span
       SemanticError::ReassignToImmutableVariable(_, span) => span
       SemanticError::TypeMismatch(_,_,_,span) => span
-      SemanticError::UndefinedFunction(_, function) => function.span 
+      SemanticError::UndefinedFunction(_, _, span) => span 
       SemanticError::UnknownVariable(_, span) => span
+      SemanticError::WrongArgCount(_, _, _, span) => span
     }
   }
 }

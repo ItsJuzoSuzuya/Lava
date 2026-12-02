@@ -24,8 +24,8 @@ pub class Context {
   }
 
   // types
-  pub func void_type(&self) -> IntType {
-    return IntType::new(self.ref, 0);
+  pub func void_type(&self) -> VoidType {
+    return LLVMVoidTypeInContext(self.ref);
   }
   
   pub func int_type(&self, bits: uint32) -> IntType {
@@ -115,7 +115,7 @@ pub extern type Builder: LLVMBuilderRef {
     return LLVMGetInsertBlock(self);
   }
 
-  pub func get_return_type(&self, fn_type: LLVMTypeRef) -> int32 {
+  pub func get_return_type(&self, fn_type: FunctionType) -> int32 {
     let r_ty = LLVMGetReturnType(fn_type);
     return LLVMGetTypeKind(r_ty);
   }
@@ -199,9 +199,15 @@ pub extern type Builder: LLVMBuilderRef {
 }
 
 pub extern type LLVMTypeRef;
-pub extern type Type: LLVMTypeRef;
+pub extern type Type: LLVMTypeRef {
+  pub func as_fn_type(&self, params: &[Type], variadic: bool) -> FunctionType {
+    return LLVMFunctionType(self, params, params.len() as uint32, variadic ? 1 : 0);
+  }
+}
 pub extern type FunctionType: Type;
 pub extern type PointerType: Type;
+pub extern type StructType: Type;
+pub extern type VoidType: Type;
 pub extern type ArrayType: Type {
   pub func new(element: Type, length: uint64) -> ArrayType {
     return LLVMArrayType2(element, length);
@@ -211,10 +217,6 @@ pub extern type IntType: Type {
   // An integer type of `size` bits, like 32 for `i32`
   pub func new(context: LLVMContextRef, size: uint32) -> IntType {
     return LLVMIntTypeInContext(context, size);
-  }
-
-  pub func as_fn_type(&self, params: &[Type], variadic: bool) -> FunctionType {
-    return LLVMFunctionType(self, params, params.len() as uint32, variadic ? 1 : 0);
   }
 
   pub func const_int(&self, val: uint64, sign_extend: bool) -> LLVMValueRef {
@@ -231,7 +233,7 @@ pub extern type Function: LLVMValueRef {
 
 pub class Variable {
   pub address: LLVMValueRef;
-  pub llvm_type: LLVMTypeRef;
+  pub llvm_type: Type;
   pub ty: Type;
   pub is_mut: bool;
 }
@@ -446,35 +448,35 @@ pub extern func LLVMWriteBitcodeToFile(module: LLVMModuleRef, path: String) -> i
 pub extern func LLVMVerifyFunction(function: LLVMValueRef, action: int32) -> int32;
 
 // Context Types
-pub extern func LLVMVoidTypeInContext(context: LLVMContextRef) -> LLVMTypeRef;
+pub extern func LLVMVoidTypeInContext(context: LLVMContextRef) -> VoidType;
 pub extern func LLVMInt1TypeInContext(context: LLVMContextRef) -> IntType;
 pub extern func LLVMInt8TypeInContext(context: LLVMContextRef) -> IntType;
 pub extern func LLVMInt16TypeInContext(context: LLVMContextRef) -> IntType;
 pub extern func LLVMInt32TypeInContext(context: LLVMContextRef) -> IntType;
 pub extern func LLVMInt64TypeInContext(context: LLVMContextRef) -> IntType;
 pub extern func LLVMIntTypeInContext(context: LLVMContextRef, bits: uint32) -> IntType;
-pub extern func LLVMFloatTypeInContext(context: LLVMContextRef) -> LLVMTypeRef;
-pub extern func LLVMDoubleTypeInContext(context: LLVMContextRef) -> LLVMTypeRef;
+pub extern func LLVMFloatTypeInContext(context: LLVMContextRef) -> Type;
+pub extern func LLVMDoubleTypeInContext(context: LLVMContextRef) -> Type;
 pub extern func LLVMPointerTypeInContext(context: LLVMContextRef, address_space: uint32) -> PointerType;
-pub extern func LLVMArrayType2(element: LLVMTypeRef, count: uint64) -> ArrayType;
-pub extern func LLVMFunctionType(ret: LLVMTypeRef, params: &[LLVMTypeRef], count: uint32, variadic: int32) -> FunctionType;
-pub extern func LLVMStructTypeInContext(context: LLVMContextRef, elements: &[LLVMTypeRef], count: uint32, packed: int32) -> LLVMTypeRef;
-pub extern func LLVMStructCreateNamed(context: LLVMContextRef, name: String) -> LLVMTypeRef;
-pub extern func LLVMStructSetBody(ty: LLVMTypeRef, elements: &[LLVMTypeRef], count: uint32, packed: int32);
-pub extern func LLVMTypeOf(value: LLVMValueRef) -> LLVMTypeRef;
-pub extern func LLVMGetReturnType(fn_type: LLVMTypeRef) -> LLVMTypeRef;
-pub extern func LLVMGetTypeKind(ty: LLVMTypeRef) -> int32;   // 0 is LLVMVoidTypeKind
+pub extern func LLVMArrayType2(element: Type, count: uint64) -> ArrayType;
+pub extern func LLVMFunctionType(ret: Type, params: &[Type], count: uint32, variadic: int32) -> FunctionType;
+pub extern func LLVMStructTypeInContext(context: LLVMContextRef, elements: &[Type], count: uint32, packed: int32) -> StructType;
+pub extern func LLVMStructCreateNamed(context: LLVMContextRef, name: String) -> StructType;
+pub extern func LLVMStructSetBody(ty: StructType, elements: &[Type], count: uint32, packed: int32);
+pub extern func LLVMTypeOf(value: LLVMValueRef) -> Type;
+pub extern func LLVMGetReturnType(fn_type: FunctionType) -> Type;
+pub extern func LLVMGetTypeKind(ty: Type) -> int32;   // 0 is LLVMVoidTypeKind
 
 // Constants and globals
-pub extern func LLVMConstInt(ty: LLVMTypeRef, value: uint64, sign_extend: int32) -> LLVMValueRef;
-pub extern func LLVMConstReal(ty: LLVMTypeRef, value: float64) -> LLVMValueRef;
-pub extern func LLVMConstNull(ty: LLVMTypeRef) -> LLVMValueRef;
-pub extern func LLVMAddGlobal(module: LLVMModuleRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
+pub extern func LLVMConstInt(ty: IntType, value: uint64, sign_extend: int32) -> LLVMValueRef;
+pub extern func LLVMConstReal(ty: Type, value: float64) -> LLVMValueRef;
+pub extern func LLVMConstNull(ty: Type) -> LLVMValueRef;
+pub extern func LLVMAddGlobal(module: LLVMModuleRef, ty: Type, name: String) -> LLVMValueRef;
 pub extern func LLVMSetInitializer(global: LLVMValueRef, value: LLVMValueRef);
 pub extern func LLVMGlobalGetValueType(global: LLVMValueRef) -> FunctionType;
 
 // Functions 
-pub extern func LLVMAddFunction(module: LLVMModuleRef, name: String, ty: LLVMTypeRef) -> Function;
+pub extern func LLVMAddFunction(module: LLVMModuleRef, name: String, ty: FunctionType) -> Function;
 pub extern func LLVMGetParam(function: LLVMValueRef, index: uint32) -> LLVMValueRef;
 pub extern func LLVMGetNamedFunction(module: Module, name: String) -> Option<Function>;
 

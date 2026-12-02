@@ -12,11 +12,12 @@ import span;
 import diagnostic;
 import std::option::{Option};
 import token;
+import declaration;
 
 pub class Sema {
   pub errors: &Vector<SemanticError>;
 
-  variables: HashMap<String, SemaVariable> = HashMap();
+  scopes: Vector<Scope> = [Scope()];
   functions: HashMap<String, SemaFunction> = HashMap();
 
   pub func check(mut &self, ast: &Vector<Statement>) {
@@ -25,47 +26,66 @@ pub class Sema {
     }
   }
 
-  func check_stmt(mut &self, stmt: &Statement) {
+  func check_stmt(mut &self, mut stmt: &Statement) {
     match stmt.kind {
       StmtKind::Assignment(var, rhs) => {
-        match self.variables.get(var) {
+        match self.variable(var) {
           Some(lhs) => {
             if !lhs.is_mut 
-              self.errors.push(SemanticError::ReassignToImmutableVariable(var, stmt.span));
+              self.error(SemanticError::ReassignToImmutableVariable(var, stmt.span));
 
             self.check_as(rhs, lhs.ty, "when assigning to '" + var + "'");
           }
-          None => self.errors.push(SemanticError::UnknownVariable(var, stmt.span))
+          None => self.error(SemanticError::UnknownVariable(var, stmt.span))
         }
       } 
-
-      StmtKind::Instantiation(name, ann, value, is_mut) => {
-        match ann {
-          // If type is declared
-          Some(ann) => {
-            let declared = self.declared_type(ann);
-            // Set values type to declared type or error when theres a mismatch
+      StmtKind::Instantiation(name, type, value, is_mut) => {
+        match type {
+          Some(declared) => {
             self.check_as(value, declared, "at declaration of '" + name + "'");
-            // Set variable
-            self.variables.set(name, SemaVariable(value.ty, is_mut));
+            self.scope().variables.set(name, SemaVariable(value.ty, is_mut));
           }
-          // If type undeclared use values ty
           None => {
             self.check_expr(value);
-            self.variables.set(name, SemaVariable(value.ty, is_mut));
+            self.scope().variables.set(name, SemaVariable(value.ty, is_mut));
           }
         }
       } 
-
       StmtKind::Print(value) => {
         self.check_expr(value);
       } 
-
       StmtKind::Expression(expr) => {
         self.check_expr(expr);
       }
+      StmtKind::Declaration(decl) => {
+        match decl.ty {
+          DeclarationType::Function(args, return_type) => {
+            self.functions.set(decl.name, SemaFunction(return_type ?? Type::Void, args.map((a) => a.type)));
 
-      _ => self.errors.push(SemanticError::NotImplementedYet("statement", stmt.span))
+            let outer = self.scopes;
+            self.scopes = [Scope()];
+            self.scope().return_type = return_type;
+            for arg in args {
+              self.scope().variables.set(arg.name, SemaVariable(arg.type, false));
+            }
+
+            self.check(decl.body.stmts);
+
+            let ret_ty = return_type ?? Type::Void;
+            if decl.body.value is Some(value)
+              self.check_as(value, ret_ty, "as the value of '" + decl.name + "'");
+            else if ret_ty != Type::Void && (decl.body.stmts.is_empty() || !(decl.body.stmts.last().kind is StmtKind::Return))
+              self.error(SemanticError::MissingReturn(decl.name, ret_ty, stmt.span));
+
+            self.scopes = outer;
+          }
+        }
+      }
+      StmtKind::Return(val) => { 
+        self.check_as(val, self.scope().return_type ?? Type::Void, "in return statement");
+      }
+
+      _ => self.error(SemanticError::NotImplementedYet("statement", stmt.span))
     }
   }
 
@@ -79,31 +99,31 @@ pub class Sema {
           _ => Type::Int(32, true)
         };
         if !ty.fits(val)
-          self.errors.push(SemanticError::IntUnfit(val.to_string(), ty, expr.span));
+          self.error(SemanticError::IntUnfit(val.to_string(), ty, expr.span));
         ty
       }
 
-      ExprKind::Identifier(name) => match self.variables.get(name) {
+      ExprKind::Identifier(name) => match self.variable(name) {
         Some(var) => var.ty,
         None => {
-          self.errors.push(SemanticError::UnknownVariable(name, expr.span));
+          self.error(SemanticError::UnknownVariable(name, expr.span));
           Type::Error
         }
       },
-      ExprKind::MethodCall(receiver, method, _) => {
-        self.check_expr(receiver);
-        match receiver.ty {
-          Type::Error => Type::Error
-          Type::Array(_, length) => match method.as_string() {
-            "len" => {
-              expr.kind = ExprKind::IntLiteral(length);
-              Type::Int(32, false)
+      ExprKind::FunctionCall(method, receiver, args) => match receiver {
+        None => self.check_call(method.as_string(), args, expr.span)
+        Some(receiver) => {
+          self.check_expr(receiver);
+          match receiver.ty {
+            Type::Error => Type::Error
+            Type::Array(_, length) => match method.as_string() {
+              "len" => {
+                expr.kind = ExprKind::IntLiteral(length);
+                Type::Int(32, false)
+              }
+              _ => self.unknown_method(receiver.ty, method)
             }
-            _ => self.unknown_method(receiver.ty, method)
-          }
-          ty => match self.functions.get(receiver.ty.to_string() + "_" + method.as_string()) {
-            Some(f) => f.ty
-            None => self.unknown_method(ty, method)
+            ty => self.check_call(ty.to_string() + "_" + method.as_string(), args, method.span)
           }
         }
       }
@@ -116,7 +136,7 @@ pub class Sema {
           : match op.result_type(lhs.ty,rhs.ty) {
             Some(ty) => ty,
             None => {
-              self.errors.push(SemanticError::InvalidOperands(op, lhs.ty, rhs.ty, expr.span));
+              self.error(SemanticError::InvalidOperands(op, lhs.ty, rhs.ty, expr.span));
               Type::Error
             }
           }
@@ -128,14 +148,14 @@ pub class Sema {
           UnaryOp::Negation => match inner.ty {
             Type::Int(_, true) | Type::Error => inner.ty
             _ => {
-              self.errors.push(SemanticError::InvalidUnary(op, inner.ty, expr.span));
+              self.error(SemanticError::InvalidUnary(op, inner.ty, expr.span));
               Type::Error
             }
           }
           UnaryOp::Bang => match inner.ty {
             Type::Boolean | Type::Error => inner.ty,
             _ => {
-              self.errors.push(SemanticError::InvalidUnary(op, inner.ty, expr.span));
+              self.error(SemanticError::InvalidUnary(op, inner.ty, expr.span));
               Type::Error
             }
           }
@@ -143,7 +163,7 @@ pub class Sema {
       }
       ExprKind::Error => Type::Error
       _ => {
-        self.errors.push(SemanticError::NotImplementedYet("this expression", expr.span));
+        self.error(SemanticError::NotImplementedYet("this expression", expr.span));
         Type::Error
       }
     };
@@ -151,9 +171,34 @@ pub class Sema {
     expr.ty = ty;
   }
 
+  func check_call(mut &self, method: String, args: &Vector<Expression>, span: Span) -> Type {
+    let function = match self.functions.get(method) {
+      Some(function) => function 
+      None => {
+        for arg in args {
+          self.check_expr(arg);
+        }
+        self.error(SemanticError::UndefinedFunction(None, method, span));
+        return Type::Error;
+      }
+    };
+
+    if args.len() != function.args.len() {
+      self.error(SemanticError::WrongArgCount(method, function.args.len(), args.len(), span));
+      return Type::Error;
+    }
+
+    mut i: uint64 = 0;
+    while i < args.len() {
+      self.check_as(args[i], function.args[i].clone(), "at argument " + (i + 1).to_string() + " of '" + method + "'");
+      i += 1;
+    }
+    return function.ret;
+  }
+
   func check_array(mut &self, values: &Vector<Expression>, expected: Option<Type>, span: Span) -> Type {
     if values.is_empty() {
-      self.errors.push(SemanticError::EmptyArrayUndefined(span));
+      self.error(SemanticError::EmptyArrayUndefined(span));
       return Type::Error;
     } 
 
@@ -166,24 +211,19 @@ pub class Sema {
     for value in values {
       self.check_expr(value, values[0].ty);
       if values[0].ty.conflicts(value.ty)
-        self.errors.push(SemanticError::ArrayElementMismatch(values[0].ty, value.ty, value.span));
+        self.error(SemanticError::ArrayElementMismatch(values[0].ty, value.ty, value.span));
     }
 
     return Type::Array(shared(values[0].ty), values.len() as uint32);
   }
 
-  func declared_type(mut &self, ann: &TypeAnnotation) -> Type {
-    match ann.resolve() {
-      Ok(ty) => ty
-      Err(e) => {
-        self.errors.push(e);
-        return Type::Error;
-      }
-    }
+  func unknown_method(mut &self, ty: Type, method: &Token) -> Type {
+    self.error(SemanticError::UndefinedFunction(ty, method.as_string(), method.span));
+    return Type::Error;
   }
 
-  func unknown_method(mut &self, ty: Type, method: &Token) -> Type {
-    self.errors.push(SemanticError::UndefinedFunction(ty, method.clone()));
+  func unknown_variable(mut &self, name: String, span: Span) -> Type {
+    self.error(SemanticError::UnknownVariable(name, span));
     return Type::Error;
   }
 
@@ -191,7 +231,25 @@ pub class Sema {
   func check_as(mut &self, expr: &Expression, expected: Type, context: String) {
     self.check_expr(expr, Some(expected));
     if expected.conflicts(expr.ty)
-      self.errors.push(SemanticError::TypeMismatch(expr.ty, expected, context, expr.span));
+      self.error(SemanticError::TypeMismatch(expr.ty, expected, context, expr.span));
+  }
+
+  func scope(&self) -> &Scope {
+    return self.scopes.last();
+  }
+
+  func variable(mut &self, name: String) -> Option<&SemaVariable> {
+    mut i = self.scopes.len();
+    while i > 0 {
+      i -= 1;      
+      if self.scopes[i].variables.get(name) is Some(var)
+        return var;
+    }
+    return None;
+  }
+
+  func error(mut &self, err: SemanticError) {
+    self.errors.push(err);
   }
 }
 
@@ -201,7 +259,17 @@ pub class SemaVariable {
 }
 
 pub class SemaFunction {
+  pub ret: Type;
+  pub args: Vector<Type>;
+}
+
+pub class SemaFunctionCall {
   pub ty: Type;
   pub args: Vector<Expression>;
+}
+
+pub class Scope {
+  pub variables: HashMap<String, SemaVariable> = HashMap();
+  pub return_type: Option<Type> = Type::Int(32, true);
 }
 
