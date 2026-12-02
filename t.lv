@@ -1,4 +1,0 @@
-func r(n: int32) -> int32 {
-  return r(n);
-}
-print(1);
