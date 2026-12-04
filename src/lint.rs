@@ -311,6 +311,12 @@ impl CodeLints<'_> {
             }
             StmtKind::Return(expr) => self.expr(expr),
             StmtKind::Instantiation { value, .. } | StmtKind::Destructure { value, .. } => self.expr(value),
+            StmtKind::Bind { value, otherwise, .. } => {
+                self.expr(value);
+                if let Some(otherwise) = otherwise {
+                    self.value_block(otherwise);
+                }
+            }
             StmtKind::Import(_) => {}
             StmtKind::While { condition, body } => {
                 if let ExprKind::Boolean(false) = condition.kind {

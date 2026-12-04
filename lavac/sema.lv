@@ -36,7 +36,7 @@ pub class Sema {
 
             self.check_as(rhs, lhs.ty, "when assigning to '" + var + "'");
           }
-          None => self.error(SemanticError::UnknownVariable(var, stmt.span))
+          None => self.unknown_variable(var, stmt.span)
         }
       } 
       StmtKind::Instantiation(name, type, value, is_mut) => {
@@ -72,10 +72,12 @@ pub class Sema {
             self.check(decl.body.stmts);
 
             let ret_ty = return_type ?? Type::Void;
-            if decl.body.value is Some(value)
-              self.check_as(value, ret_ty, "as the value of '" + decl.name + "'");
-            else if ret_ty != Type::Void && (decl.body.stmts.is_empty() || !(decl.body.stmts.last().kind is StmtKind::Return))
-              self.error(SemanticError::MissingReturn(decl.name, ret_ty, stmt.span));
+            if !self.block_returns(decl.body)
+              if decl.body.value is Some(value)
+                self.check_as(value, ret_ty, "as the value of '" + decl.name + "'");
+              else if ret_ty != Type::Void 
+                self.error(SemanticError::MissingReturn(decl.name, ret_ty, stmt.span));
+            
 
             self.scopes = outer;
           }
@@ -91,7 +93,7 @@ pub class Sema {
 
   func check_expr(mut &self, mut expr: &Expression, expected: Option<Type> = None) {
     let ty = match expr.kind {
-      ExprKind::Array(values) => self.check_array(values, expected, expr.span)
+      ExprKind::Array => self.check_array(expr, expected)
       ExprKind::Boolean => Type::Boolean,
       ExprKind::IntLiteral(val) => {
         let ty = match expected {
@@ -106,7 +108,7 @@ pub class Sema {
       ExprKind::Identifier(name) => match self.variable(name) {
         Some(var) => var.ty,
         None => {
-          self.error(SemanticError::UnknownVariable(name, expr.span));
+          self.unknown_variable(name, expr.span);
           Type::Error
         }
       },
@@ -161,7 +163,8 @@ pub class Sema {
           }
         }
       }
-      ExprKind::Error => Type::Error
+      ExprKind::Error => Type::Error,
+      ExprKind::If(condition, if_then, if_else) => self.check_if(condition, if_then, if_else)
       _ => {
         self.error(SemanticError::NotImplementedYet("this expression", expr.span));
         Type::Error
@@ -169,6 +172,12 @@ pub class Sema {
     };
 
     expr.ty = ty;
+  }
+
+  func check_block(mut &self, mut block: &Block) {
+    self.check(block.stmts);
+    if block.value is Some(val) 
+      self.check_expr(val);
   }
 
   func check_call(mut &self, method: String, args: &Vector<Expression>, span: Span) -> Type {
@@ -196,10 +205,12 @@ pub class Sema {
     return function.ret;
   }
 
-  func check_array(mut &self, values: &Vector<Expression>, expected: Option<Type>, span: Span) -> Type {
+  func check_array(mut &self, mut expr: &Expression, expected: Option<Type>) {
+    expr.kind is ExprKind::Array(values);
+
     if values.is_empty() {
       self.error(SemanticError::EmptyArrayUndefined(span));
-      return Type::Error;
+      expr.ty = Type::Error;
     } 
 
     let hint = match expected {
@@ -214,7 +225,66 @@ pub class Sema {
         self.error(SemanticError::ArrayElementMismatch(values[0].ty, value.ty, value.span));
     }
 
-    return Type::Array(shared(values[0].ty), values.len() as uint32);
+    expr.ty = Type::Array(shared(values[0].ty), values.len() as uint32);
+  }
+
+  func check_if(mut &self, condition: &Expression, if_then: &Block, if_else: &Option<Block>, span: Span) {
+    self.check_expr(condition);
+    if condition.ty != Type::Boolean 
+      self.error(SemanticError::TypeMismatch(condition.ty, Type::Boolean, "as condition", condition.span));
+
+    self.check_block(if_then);
+
+    if if_else is Some(branch) {
+      let if_ty = !if_then.stmts.is_empty() ? 
+        if_then.stmts.last().kind is StmtKind::Value(val) 
+          ? val.ty 
+          : Type::Void
+        : Type::Void;
+
+      self.check_block(branch);
+
+      let else_ty = !branch.stmts.is_empty() ?
+        branch.stmts.last().kind is StmtKind::Value(val) 
+          ? val.ty 
+          : Type::Void
+        : Type::Void;
+
+      if if_ty.conflicts(else_ty) 
+        self.error(SemanticError::IfBranchMismatch(if_ty, else_ty, span));
+
+      return if_ty;
+    } else {
+      Type::Void
+    }
+  }
+
+  func block_returns(&self, block: &Block) -> bool {
+    for stmt in block.stmts {
+      if self.stmt_returns(stmt)
+        return true;
+    }
+
+    return block.value is Some(value) && self.expr_returns(value);
+  }
+
+  func stmt_returns(&self, stmt: &Statement) -> bool {
+    match stmt.kind {
+      StmtKind::Return => true
+      StmtKind::Value => true
+      StmtKind::Expression(expr) => self.expr_returns(expr)
+      _ => false
+    }
+  }
+
+  func expr_returns(&self, expr: &Expression) -> bool {
+    match expr.kind {
+      ExprKind::If(_, if_then, if_else) => match if_else {
+        Some(branch) => self.block_returns(if_then) && self.block_returns(branch)
+        None => false
+      }
+      _ => false
+    }
   }
 
   func unknown_method(mut &self, ty: Type, method: &Token) -> Type {
@@ -238,7 +308,7 @@ pub class Sema {
     return self.scopes.last();
   }
 
-  func variable(mut &self, name: String) -> Option<&SemaVariable> {
+  func variable(&self, name: String) -> Option<&SemaVariable> {
     mut i = self.scopes.len();
     while i > 0 {
       i -= 1;      

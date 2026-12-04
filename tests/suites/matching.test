@@ -683,3 +683,142 @@ func bump_all(h: &Holder) {
 }
 --- error
 method 'bump' changes 'self', so 'item' has to be mutable
+
+=== bind keeps the names until the block ends
+enum Shape {
+  Circle => int32,
+  Rect => (int32, int32)
+}
+func area(s: &Shape) -> int32 {
+  s bind Shape::Rect(w, h) ?? return 0;
+  w * h
+}
+print(area(Shape::Rect((3, 4))));
+print(area(Shape::Circle(2)));
+--- output
+12
+0
+
+=== bind leaves a loop with break or continue
+import std::option::{Option};
+func at(n: int32) -> Option<int32> {
+  if n < 5 { return Some(n); }
+  return None;
+}
+mut i = 0;
+mut sum = 0;
+while true {
+  let n = i;
+  i += 1;
+  at(n) bind Some(x) ?? break;
+  x % 2 == 0 bind true ?? continue;
+  sum += x;
+}
+print(sum);
+--- output
+6
+
+=== bind of a temporary that owns memory
+import std::option::{Option};
+func make(n: int32) -> Option<String> {
+  if n > 0 { return Some("item " + n.to_string()); }
+  return None;
+}
+func label(n: int32) -> String {
+  make(n) bind Some(s) ?? return "nothing";
+  s + "!"
+}
+print(label(0));
+print(label(2));
+--- output
+nothing
+item 2!
+
+=== bind through a mut reference while changing another field
+import std::vector::{Vector};
+enum Kind {
+  List => Vector<int32>,
+  Number => int32
+}
+class Node {
+  pub kind: Kind = kind;
+  pub size: int32 = 0;
+  Constructor(kind: Kind);
+}
+func measure(mut node: &Node) {
+  node.kind bind Kind::List(values) ?? return;
+  node.size = values.len() as int32;
+}
+mut v = Vector<int32>();
+v.push(1);
+v.push(2);
+mut list = Node(Kind::List(v));
+measure(list);
+print(list.size);
+mut number = Node(Kind::Number(4));
+measure(number);
+print(number.size);
+--- output
+2
+0
+
+=== bind can panic when it doesn't match
+import std::option::{Option};
+func must(o: Option<int32>) -> int32 {
+  o bind Some(v) ?? panic("no value");
+  v
+}
+print(must(Some(7)));
+print(must(None));
+--- output
+7
+error: no value
+
+=== bind without ?? needs a pattern that always matches
+let t = (5, 6);
+t bind (a, b);
+print(a * b);
+--- output
+30
+
+=== bind of a pattern that can fail needs ??
+import std::option::{Option};
+func f(o: Option<int32>) -> int32 {
+  o bind Some(v);
+  v
+}
+print(f(Some(1)));
+--- error
+this pattern doesn't match None, say what happens then with `??`
+
+=== what follows ?? of bind has to leave
+import std::option::{Option};
+func f(o: Option<int32>) -> int32 {
+  o bind Some(v) ?? 5;
+  v
+}
+print(f(Some(1)));
+--- error
+it has to leave with `return`, `break`, `continue` or a call like `panic(...)`
+
+=== the names of bind don't exist after ??
+import std::option::{Option};
+func f(o: Option<int32>) -> int32 {
+  o bind Some(v) ?? return v;
+  v
+}
+print(f(Some(1)));
+--- error
+unknown identifier 'v'
+
+=== the names of bind are gone after the block
+import std::option::{Option};
+func f(o: Option<int32>) -> int32 {
+  if true {
+    o bind Some(v) ?? return 0;
+  }
+  v
+}
+print(f(Some(1)));
+--- error
+unknown identifier 'v'

@@ -1247,6 +1247,16 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
+            // The names are variables until the block ends, like the one of `let`
+            StmtKind::Bind { value, pattern, otherwise } => {
+                self.expr(value);
+                if let Some(otherwise) = otherwise {
+                    for stmt in &otherwise.stmts {
+                        self.stmt(stmt);
+                    }
+                }
+                self.pattern(pattern, &stmt.span, usize::MAX);
+            }
             StmtKind::While { condition, body } => {
                 let end = self.block_end(&stmt.span);
                 self.condition(condition, end);

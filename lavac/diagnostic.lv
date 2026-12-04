@@ -116,6 +116,11 @@ pub enum SemanticError {
     span: Span,
   },
   EmptyArrayUndefined => Span,
+  IfBranchMismatch => {
+    then_ty: type::Type,
+    else_ty: type::Type,
+    span: Span
+  },
   InvalidOperands => {
     op: BinaryOp,
     lhs: type::Type,
@@ -181,6 +186,7 @@ pub enum SemanticError {
       SemanticError::ArrayElementMismatch(expected, got, _) => "array element is '" + got.to_string() + "', but the first element made it '" + expected.to_string() + "'"
       SemanticError::EmptyArrayUndefined(_) => "empty arrays have no defined use case"
       SemanticError::ConstantExpected(context, _) => context + " must be constant"
+      SemanticError::IfBranchMismatch(then_ty, else_ty, _) => "'if' and 'else' have different types: 'if' gives '" + then_ty.to_string() + "', but 'else' gives '" + else_ty.to_string() + "'"
       SemanticError::InvalidOperands(op, lhs, rhs, _) => "The '" + op.to_string() + "' operation can't be used on '" + lhs.to_string() + "' and '" + rhs.to_string() + "'"
       SemanticError::IntegerOverflow(expr, ty, _) => "'" + expr + "' overflows '" + ty.to_string() + "'"
       SemanticError::IntUnfit(value, ty, _) => "'" + value + "' doesn't fit into '" + ty.to_string() + "'"
@@ -205,6 +211,7 @@ pub enum SemanticError {
       SemanticError::ArrayElementMismatch(_,_,span) => span
       SemanticError::EmptyArrayUndefined(span) => span
       SemanticError::ConstantExpected(_, span) => span
+      SemanticError::IfBranchMismatch(_, _, span) => span
       SemanticError::IntegerOverflow(_, _, span) => span
       SemanticError::IntUnfit(_, _, span) => span
       SemanticError::InvalidUnary(_,_,span) => span

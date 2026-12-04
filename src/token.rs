@@ -28,6 +28,8 @@ pub enum Token {
   UInt32Ty,
   UInt64Ty,
 
+  /// `value bind Pattern(x) ?? return;`, see [`crate::statement::StmtKind::Bind`].
+  Bind,
   Break,
   Class,
   Constructor,
@@ -124,6 +126,7 @@ impl Display for Token {
             Token::UInt32Ty  => write!(f, "uint32"),
             Token::UInt64Ty  => write!(f, "uint64"),
 
+            Token::Bind         => write!(f, "bind"),
             Token::Break        => write!(f, "break"),
             Token::Continue     => write!(f, "continue"),
             Token::Print        => write!(f, "print"),
@@ -338,6 +341,7 @@ impl Token {
             "uint32"        => Token::UInt32Ty,
             "uint64"        => Token::UInt64Ty,
 
+            "bind"          => Token::Bind,
             "break"         => Token::Break,
             "class"         => Token::Class,
             "Constructor"   => Token::Constructor,

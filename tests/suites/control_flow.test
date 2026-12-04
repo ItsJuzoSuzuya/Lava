@@ -514,10 +514,89 @@ if n == 2 {
 --- output
 two
 
-=== an if gives no value
-let x = if true { 1 } else { 2 };
+=== an if gives a value
+let x = if false { 1 } else { 2 };
+print(x);
+--- output
+2
+
+=== an if is the value a function returns
+func sign(n: int32) -> int32 {
+  if n < 0 { -1 } else if n == 0 { 0 } else { 1 }
+}
+print(sign(-4));
+print(sign(0));
+print(sign(9));
+--- output
+-1
+0
+1
+
+=== an if giving a value needs an else
+let x = if true { 1 };
 --- error
-an 'if' doesn't give a value, choose one with `condition ? value : other`
+an if giving a value needs an else
+
+=== a value in an if without else is an error
+func f(a: int32) -> int32 {
+  if a > 10 { a }
+  a + 1
+}
+print(f(30));
+--- error
+this value is thrown away, nothing receives the value of this if
+
+=== an if else in the middle of a block can't give a value
+func f(a: int32) -> int32 {
+  if a > 10 { a } else { a + 1 }
+  a * 2
+}
+print(f(30));
+--- error
+this value is thrown away, nothing receives the value of this if
+
+=== a call ending a branch of an if statement needs a ';'
+func double(a: int32) -> int32 {
+  a * 2
+}
+func f(a: int32) -> int32 {
+  if a > 10 { double(a) }
+  a
+}
+print(f(30));
+--- error
+this value is thrown away, nothing receives the value of this if
+
+=== branches of an if statement ending in ';' only run
+func double(a: int32) -> int32 {
+  a * 2
+}
+func f(a: int32) -> int32 {
+  if a > 10 { double(a); } else { a + 1; }
+  a
+}
+print(f(30));
+--- output
+30
+
+=== a value in an if without else in a match arm is an error
+enum Op { Add, Neg }
+let a = 30;
+let x = match Op::Add {
+  Op::Add => {
+    if a > 10 { a }
+    a + 1
+  },
+  Op::Neg => -a,
+};
+print(x);
+--- error
+this value is thrown away, nothing receives the value of this if
+
+=== different if value types are an error
+let x = if true { 1 } else { "one" };
+--- error
+type 'String' does not match 'int32' in if branch value
 
 === different ternary value types are an error
 let x = true ? 1 : "one";

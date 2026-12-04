@@ -47,6 +47,16 @@ pub enum StmtKind {
         value: Expr,
         mutable: bool,
     },
+    /// `value bind Pattern(x) ?? return;`, the names of the pattern become
+    /// variables until the end of the block. If the value doesn't match,
+    /// `otherwise` runs, which has to leave with `return`, `break`, `continue`
+    /// or a call like `panic(...)`. It's `None` only for a pattern that can't
+    /// fail, like `point bind Point { x, y };`.
+    Bind {
+        value: Expr,
+        pattern: Pattern,
+        otherwise: Option<Block>,
+    },
     /// `while condition { ... }`
     While {
         condition: Expr,
@@ -69,6 +79,7 @@ impl Display for StmtKind {
             StmtKind::Destructure { names, value, .. } => write!(f, "Destructure(({}), {})", names.join(", "), value.kind),
             StmtKind::Instantiation { name, typedef, value, ..}    =>
                 write!(f, "Instantiation({}, {}, {})", name, typedef.clone().unwrap_or_else(|| Type::from(value.kind.clone())) , value.kind),
+            StmtKind::Bind { value, pattern, .. } => write!(f, "Bind({} bind {})", value.kind, pattern),
             StmtKind::While { condition, .. }  => write!(f, "While({})", condition.kind),
             StmtKind::Break                    => write!(f, "Break"),
             StmtKind::Continue                 => write!(f, "Continue"),
@@ -179,6 +190,35 @@ impl Codegen for Stmt {
                 ctx.push_var(name.to_string(), llvm_ty, ptr, nominal_name);
 
                 return None;
+            }
+            StmtKind::Bind { value, pattern, otherwise } => {
+                let function = ctx.builder.get_insert_block().and_then(|b| b.get_parent())
+                    .expect("bind outside of a function");
+                let bind_bb = ctx.context.append_basic_block(function, "bind");
+                // Like an `is`, a temporary value lives until the scope ends, the names look into it
+                let is_mark = ctx.pending_is.len();
+                let matched = codegen_is(ctx, value, pattern);
+                match otherwise {
+                    Some(otherwise) => {
+                        let failed_bb = ctx.context.append_basic_block(function, "bind_failed");
+                        ctx.builder.build_conditional_branch(matched, bind_bb, failed_bb).unwrap();
+                        ctx.builder.position_at_end(failed_bb);
+                        // Sema made sure it leaves, a call like `panic(...)` never comes back
+                        let never_bb = ctx.context.append_basic_block(function, "bind_never");
+                        codegen_value_block(ctx, otherwise, never_bb, None);
+                        ctx.builder.position_at_end(never_bb);
+                        ctx.builder.build_unreachable().unwrap();
+                    }
+                    // The pattern can't fail
+                    None => {
+                        ctx.builder.build_unconditional_branch(bind_bb).unwrap();
+                    }
+                }
+                // Not truncated by a scope like the branch of an `if`, the names stay until the block ends
+                ctx.builder.position_at_end(bind_bb);
+                bind_is_patterns(ctx, is_mark);
+                ctx.pending_is.truncate(is_mark);
+                None
             }
             StmtKind::While { condition, body } => {
                 let function = ctx.builder.get_insert_block().and_then(|b| b.get_parent())

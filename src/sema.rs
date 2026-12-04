@@ -1062,6 +1062,11 @@ impl Sema {
         if through_deref(place) {
             SemanticError::CannotMoveBorrowed { what: what.to_string(), span: span.clone() }.throw(&self.source);
         }
+        // Like `v.last().kind`: the base is a reference a call gave back, not a
+        // temporary, the value belongs to someone else
+        if through_borrowed_temporary(place) {
+            SemanticError::CannotMoveBorrowed { what: what.to_string(), span: span.clone() }.throw(&self.source);
+        }
         let Some(root) = root_variable(place) else { return };
         // Out of a `mut &self` or `mut &` parameter it's fine if the field gets a value
         // again before the function ends, see `check_given_back`
@@ -1167,6 +1172,50 @@ impl Sema {
         self.pattern_owner = self.owner_of(value);
         self.check_pattern(pattern, &value_ty, span);
         Type::Bool
+    }
+
+    /// Checks `value bind pattern ?? otherwise`. Unlike with `is`, the names of
+    /// the pattern stay in the scope until the block ends, like variables.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `otherwise` can run to its end instead of leaving, or is
+    /// missing although the pattern can fail.
+    fn check_bind(&mut self, value: &mut Expr, pattern: &mut Pattern, otherwise: &mut Option<Block>, span: &Span) {
+        // Only read like a match's scrutinee, a `&` is matched by the value it refers to
+        let value_ty = match self.check_borrowed(value, None) {
+            Type::Ref(inner) => *inner,
+            other => other,
+        };
+
+        // Runs when the value doesn't match, before the names exist. It leaves,
+        // so what it moves is still there in the code after the `bind`
+        if let Some(otherwise) = otherwise {
+            let prev_scope = self.scope.clone();
+            let prev_borrowed = self.borrowed.clone();
+            let moved_before = self.moved.clone();
+            self.check_value_block(otherwise, None, "bind", span);
+            if !block_leaves(otherwise) {
+                diagnostic::throw(
+                    "after '??' of 'bind' comes what happens when the value doesn't match, \
+                     it has to leave with `return`, `break`, `continue` or a call like `panic(...)`",
+                    Some(otherwise.stmts.first().map_or(span.clone(), |stmt| stmt.span.clone())), &self.source);
+            }
+            self.scope = prev_scope;
+            self.borrowed = prev_borrowed;
+            self.moved = moved_before;
+        }
+
+        self.pattern_owner = self.owner_of(value);
+        self.check_pattern(pattern, &value_ty, span);
+        if otherwise.is_none() && !self.patterns_cover(&value_ty, &[pattern]) {
+            let arm = MatchArm { pattern: pattern.clone(), block: Block { stmts: Vec::new(), value: None }, span: span.clone() };
+            let missing = self.missing_cases(&value_ty, &[arm]);
+            let unmatched = if missing.is_empty() { "every value".to_string() } else { missing.join(", ") };
+            diagnostic::throw(
+                format!("this pattern doesn't match {}, say what happens then with `??`, like `?? return`", unmatched),
+                Some(span.clone()), &self.source);
+        }
     }
 
     /// Takes the names bound by `is` since there were `mark` of them out of
@@ -3462,6 +3511,12 @@ impl Sema {
                     self.moved.remove(name.as_str());
                 }
             }
+            StmtKind::Bind { pattern, .. } => {
+                for name in pattern.names() {
+                    self.moved.remove(name.as_str());
+                    self.scope.insert(name, (Type::Unknown, false));
+                }
+            }
             _ => {}
         }
     }
@@ -3570,6 +3625,10 @@ impl Sema {
             }
             StmtKind::Import(expr) => self.check_expr(expr),
             StmtKind::Expression(expr) => self.check_unused(expr),
+            StmtKind::Bind { value, pattern, otherwise } => {
+                self.check_bind(value, pattern, otherwise, &stmt_span);
+                Type::Void
+            }
             StmtKind::While { condition, body } => {
                 // Names an `is` in the condition binds exist in the body only
                 let is_mark = self.is_bindings.len();
@@ -3806,6 +3865,9 @@ impl Sema {
         // function, like with `return`, never gets there
         let moved_before = self.moved.clone();
         self.check_branch(then_block, as_value.then_some(&mut result_ty), &span);
+        if !as_value {
+            self.check_not_thrown_away(then_block);
+        }
         self.drop_is_bindings(is_mark);
         let mut moved_after = std::mem::replace(&mut self.moved, moved_before.clone());
         if block_returns(then_block) {
@@ -3814,6 +3876,9 @@ impl Sema {
         match else_block {
             Some(else_block) => {
                 self.check_branch(else_block, as_value.then_some(&mut result_ty), &span);
+                if !as_value {
+                    self.check_not_thrown_away(else_block);
+                }
                 if !block_returns(else_block) {
                     moved_after.extend(self.moved.drain());
                 }
@@ -3830,6 +3895,24 @@ impl Sema {
             Some(ty) if ty != Type::Void => ty,
             _ => SemanticError::WithoutValue { what: "if", span }.throw(&self.source),
         }
+    }
+
+    /// Checks that `block`, a branch of an `if` whose value nothing receives,
+    /// doesn't end in a value: without `;` an expression is the value of the
+    /// branch, like `a` in `if a > 10 { a }`, and it would silently get lost.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the branch ends in a value.
+    fn check_not_thrown_away(&self, block: &Block) {
+        let Some(value) = block.value.as_deref() else { return };
+        if matches!(value.ty, Type::Void | Type::Unknown) || leaves(value) {
+            return;
+        }
+        diagnostic::throw(
+            "this value is thrown away, nothing receives the value of this if. \
+             Make the if the last expression of its block, use `return`, or end it with ';' to only run it",
+            Some(value.span.clone()), &self.source);
     }
 
     /// Checks a branch of an `if`, which is its own scope, see [`Sema::check_value_block`].
@@ -4967,10 +5050,9 @@ impl Sema {
             // The parser only makes it after `??`, which becomes a match before getting here
             ExprKind::Leave(_) => diagnostic::throw("'return', 'break' and 'continue' only give no value after '??'", Some(span.clone()), &self.source),
             // Used as a value, both branches give one, see `check_if`
-            // `if` only runs code, values are chosen with `? :`
-            ExprKind::If { .. } => diagnostic::throw(
-                "an 'if' doesn't give a value, choose one with `condition ? value : other`, or use `match`",
-                Some(span.clone()), &self.source),
+            ExprKind::If { condition, then_block, else_block } => {
+                self.check_if(condition, then_block, else_block, Some((expected.clone(), span.clone())))
+            }
             ExprKind::Ternary { condition, then_value, else_value } => {
                 self.check_ternary(condition, then_value, else_value, Some((expected.clone(), span.clone())))
             }
@@ -6641,6 +6723,8 @@ fn breaks(body: &[Stmt]) -> bool {
         StmtKind::Break => true,
         StmtKind::Expression(expr) | StmtKind::Return(expr) => in_expr(expr),
         StmtKind::Instantiation { value, .. } | StmtKind::Destructure { value, .. } => in_expr(value),
+        // `x bind Some(v) ?? break;`
+        StmtKind::Bind { value, otherwise, .. } => in_expr(value) || otherwise.as_ref().is_some_and(in_block),
         // A `break` in an inner loop leaves that one
         StmtKind::While { .. } => false,
         _ => false,
@@ -7019,6 +7103,19 @@ fn through_deref(expr: &Expr) -> bool {
         ExprKind::Deref(_) => true,
         ExprKind::FieldAccess { object, .. } | ExprKind::Index { object, .. } => through_deref(object),
         _ => false,
+    }
+}
+
+/// Whether the place `expr` is reached through a reference that isn't a
+/// variable, like the `&Statement` that `v.last()` gives in `v.last().kind`.
+/// Variables are left to [`Sema::move_out_of`], which allows moving out of
+/// `mut &` parameters.
+fn through_borrowed_temporary(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Identifier(_) => false,
+        ExprKind::FieldAccess { object, .. } | ExprKind::Index { object, .. } =>
+            matches!(expr.ty, Type::Ref(_)) || through_borrowed_temporary(object),
+        _ => matches!(expr.ty, Type::Ref(_)),
     }
 }
 

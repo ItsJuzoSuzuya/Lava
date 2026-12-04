@@ -601,6 +601,11 @@ impl Parser {
                 continue;
             }
             let expr = self.next_expression();
+            if matches!(self.peek().0, Token::Bind) {
+                let kind = self.parse_bind(expr);
+                stmts.push(Stmt::new(kind, span, Type::Unknown));
+                continue;
+            }
             let block_like = matches!(expr.kind, ExprKind::If { .. } | ExprKind::Match { .. });
             let gives_no_value = matches!(expr.kind, ExprKind::If { else_block: None, .. });
             if matches!(self.peek().0, Token::RBrace) && !gives_no_value {
@@ -2266,8 +2271,39 @@ impl Parser {
     /// Panics if the expression is invalid or isn't followed by `;`.
     fn parse_expr_stmt(&mut self, cur_token: Token, span: Span) -> StmtKind {
         let expr = self.parse_expression(cur_token, span);
+        if matches!(self.peek().0, Token::Bind) {
+            return self.parse_bind(expr);
+        }
         self.expect(Token::Semicolon, "after expression statement");
         StmtKind::Expression(expr)
+    }
+
+    /// Parses the rest of `value bind Pattern(x) ?? leave;` after the already
+    /// parsed `value`, with `bind` next. What follows `??` is `return`,
+    /// `break`, `continue` or an expression like `panic("...")`, sema checks
+    /// that it leaves.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pattern is invalid or the statement isn't closed with `;`.
+    fn parse_bind(&mut self, value: Expr) -> StmtKind {
+        self.consume(); // consume 'bind'
+        let (pattern, _) = self.parse_pattern();
+        let otherwise = if matches!(self.peek().0, Token::QuestionQuestion) {
+            self.consume();
+            let (cur, span) = self.next_token();
+            let leave = match cur {
+                Token::Return => StmtKind::Return(self.parse_return_value()),
+                Token::Break => StmtKind::Break,
+                Token::Continue => StmtKind::Continue,
+                other => StmtKind::Expression(self.parse_expression(other, span.clone())),
+            };
+            Some(Block { stmts: vec![Stmt::new(leave, span, Type::Unknown)], value: None })
+        } else {
+            None
+        };
+        self.expect(Token::Semicolon, "after 'bind'");
+        StmtKind::Bind { value, pattern, otherwise }
     }
 
     // --- Expression Parsing ---

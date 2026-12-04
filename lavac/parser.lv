@@ -77,6 +77,12 @@ pub class Parser {
       return Statement(StmtKind::Assignment(name, value), token.span);
     }
 
+    if expr.kind is ExprKind::If {
+      if self.peek().kind == TokenKind::Semicolon
+        self.consume();
+      return Statement(StmtKind::Expression(expr), token.span);
+    }
+
     self.expect(TokenKind::Semicolon);
     return Statement(StmtKind::Expression(expr), token.span);
   }
@@ -237,10 +243,15 @@ pub class Parser {
   func parse_if(mut &self) -> Expression {
     let condition = self.parse_expr();
     self.expect(TokenKind::LBrace);
-    let body = self.parse_block();
+    let if_body = self.parse_block();
     let span = condition.span;
-    let kind = ExprKind::If(unique(condition), unique(body), None);
-    return Expression(kind, span, type::Type::Void);
+    mut else_body: Option<Unique<Block>> = None;
+    if self.peek().kind == TokenKind::Else {
+      self.consume();
+      else_body = unique(self.parse_block());
+    }
+    let kind = ExprKind::If(unique(condition), unique(if_body), else_body);
+    return Expression(kind, span, Type::Void);
   }
 
   func parse_name_or_call(mut &self) -> Expression {
