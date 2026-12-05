@@ -1,6 +1,6 @@
 use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, rc::Rc};
 
-use crate::{declaration::{Declaration, DeclarationKind, Extern, ExternItem, TypeParam, Visibility}, diagnostic::{self, CompileError}, module::{self, Import}, runtime, expression::{Block, Expr, ExprKind, LambdaParam, MatchArm, Pattern, prelude_variant_enum}, field::Field, param::Param, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
+use crate::{declaration::{Declaration, DeclarationKind, Extern, ExternItem, TypeParam, Visibility}, diagnostic::{self, CompileError}, module::{self, Import}, runtime, expression::{Block, Expr, ExprKind, LambdaParam, MatchArm, Pattern, prelude_variant_enum}, field::Field, param::{Param, Refine}, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
 
 enum SemanticError {
     AmbiguousMethod { method: String, class: String, traits: Vec<String>, span: Span },
@@ -435,6 +435,19 @@ pub struct Sema {
     /// Names bound by `value is pattern` expressions that are still in scope,
     /// the most recent last, with what they meant before.
     is_bindings: Vec<IsBinding>,
+    /// Places known to hold one variant, by how they're written (see
+    /// [`place_path`]), like `expr.kind` in the arm `ExprKind::FunctionCall => ...`
+    /// of a match on it, after `expr.kind is ExprKind::FunctionCall` or a `bind`,
+    /// or for a parameter `expr: &Expression is FunctionCall`. A parameter with
+    /// `is` needs its argument known, see [`Refine`], and a `bind` of a known
+    /// place's variant needs no `??`. Assigning the place or passing it as
+    /// `mut &` makes it unknown again.
+    known: HashMap<String, String>,
+    /// The [`Sema::known`] places relied on, and the ones that became unknown,
+    /// since the loop around began. A loop can't rely on a place it changes,
+    /// it would be different in the next round.
+    known_used: HashSet<String>,
+    known_lost: HashSet<String>,
     /// Whether the expression checked next is a condition whose `is` bindings
     /// stay in scope afterwards, like the left side of `&&` or the condition of
     /// an `if`. Anywhere else they're gone once the expression is checked.
@@ -498,10 +511,19 @@ pub struct Sema {
     probe_targets: Vec<String>,
 }
 
+/// What a `value is pattern` adds until it's out of scope again.
+#[derive(Clone)]
+enum IsBinding {
+    Name(IsName),
+    /// The place `value`, known to be the variant of the pattern (see
+    /// [`Sema::known`]), and what was known of it before.
+    Known(String, Option<String>),
+}
+
 /// A name bound by `value is pattern`, with what the name meant before, to
 /// put back once the binding is out of scope.
 #[derive(Clone)]
-struct IsBinding {
+struct IsName {
     name: String,
     scope: Option<(Type, bool)>,
     /// The moved paths of the earlier variable, like `p` or `p.left`.
@@ -514,6 +536,7 @@ struct IsBinding {
 struct Snapshot {
     scope: HashMap<String, (Type, bool)>,
     is_bindings: usize,
+    known: HashMap<String, String>,
     method_target: Option<Type>,
     moved: HashSet<String>,
     borrowed: HashSet<String>,
@@ -548,7 +571,7 @@ impl Sema {
             pending_instances: Vec::new(), instances: Vec::new(), type_subst: HashMap::new(), expected_type: None,
             moved: HashSet::new(), borrowed: HashSet::new(), binding_roots: HashMap::new(),
             globals: HashSet::new(), used_globals: RefCell::new(HashSet::new()), in_lambda: false,
-            pattern_owner: Owner::Temporary, is_bindings: Vec::new(), keep_is_bindings: false, borrowing: false, field_object: false,
+            pattern_owner: Owner::Temporary, is_bindings: Vec::new(), known: HashMap::new(), known_used: HashSet::new(), known_lost: HashSet::new(), keep_is_bindings: false, borrowing: false, field_object: false,
             source: Rc::from(""), module: String::new(), current_return_type: None, oversized_literals: HashMap::new(), loop_depth: 0,
             externs: HashMap::new(), handles: HashSet::new(), handle_bases: HashMap::new(), method_target: None, method_target_used: Cell::new(false), imported_modules: Vec::new(), module_names: HashMap::new(), plain_names: HashMap::new(), ambiguous: HashMap::new(), aliases: HashMap::new(), imported_items: Vec::new(),
             errors: Vec::new(), used_unknown: Cell::new(false), probing: false, probe_targets: Vec::new(),
@@ -1135,6 +1158,7 @@ impl Sema {
     /// owning or borrowing its value like [`Sema::pattern_owner`] says.
     fn add_binding(&mut self, name: &str, ty: Type) {
         self.scope.insert(name.to_string(), (ty, false));
+        self.forget_known_root(name);
         self.moved.remove(name);
         self.borrowed.remove(name);
         self.binding_roots.remove(name);
@@ -1160,18 +1184,197 @@ impl Sema {
             other => other,
         };
         for name in pattern.names() {
-            let binding = IsBinding {
+            let binding = IsName {
                 scope: self.scope.get(&name).cloned(),
                 moved: self.moved.iter().filter(|path| path_root(path) == name).cloned().collect(),
                 borrowed: self.borrowed.contains(&name),
                 root: self.binding_roots.get(&name).cloned(),
                 name,
             };
-            self.is_bindings.push(binding);
+            self.is_bindings.push(IsBinding::Name(binding));
         }
         self.pattern_owner = self.owner_of(value);
         self.check_pattern(pattern, &value_ty, span);
+        // Where its names exist, `expr.kind is ExprKind::FunctionCall` makes `expr.kind` known
+        if let Some((path, variant)) = known_place(value, pattern) {
+            let before = self.known.insert(path.clone(), variant);
+            self.is_bindings.push(IsBinding::Known(path, before));
+        }
         Type::Bool
+    }
+
+    /// Makes the places starting with `path` unknown, see [`Sema::known`],
+    /// because the value there may change, like after `path = ...`.
+    fn forget_known(&mut self, path: &str) {
+        let changed: Vec<String> = self.known.keys()
+            .filter(|known| known.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('.')))
+            .cloned().collect();
+        for known in changed {
+            self.known.remove(&known);
+            self.known_lost.insert(known);
+        }
+    }
+
+    /// Ends what a block that started with [`Sema::known`] being `before`
+    /// made known, like with a `bind`. What it made unknown stays unknown.
+    fn keep_known_of(&mut self, before: &HashMap<String, String>) {
+        self.known.retain(|path, variant| before.get(path) == Some(variant));
+    }
+
+    /// Makes the places of the variable `name` unknown, because a new
+    /// variable with that name hides it.
+    fn forget_known_root(&mut self, name: &str) {
+        self.known.retain(|known, _| path_root(known) != name);
+    }
+
+    /// Whether `pattern` matches every value of `ty`, an enum, that is the
+    /// variant `variant`, like `ExprKind::FunctionCall(method, receiver, args)` does.
+    fn covers_known_variant(&self, ty: &Type, variant: &str, pattern: &Pattern) -> bool {
+        let Type::Enum(name) = ty else { return false };
+        let Some((_, _, payload_ty)) = self.enums.get(name).and_then(|variants| variants.iter().find(|(v, ..)| v == variant)) else { return false };
+        self.covers_variant(ty, variant, payload_ty, &[], &[vec![Some(pattern)]])
+    }
+
+    /// Checks that `arg`, passed to the parameter of type `ty` with `is` of the
+    /// function `function`, is known to be the variant, see [`Sema::known`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if it isn't known to be.
+    fn check_refined_argument(&mut self, arg: &Expr, ty: &Type, refine: &Refine, function: &str) {
+        // A parameter whose variant fits no field gets its error where the function is checked
+        let Ok((field, enum_name)) = self.refined_field(ty, refine) else { return };
+        let mut value = arg;
+        while let ExprKind::Ref(inner) | ExprKind::Deref(inner) = &value.kind {
+            value = inner;
+        }
+        // The variant built right there, like `Kind::Name("hi")` for a parameter `k: Kind is Name`
+        let constructor = format!("{}__{}", enum_name, refine.variant);
+        let built_here = match &value.kind {
+            ExprKind::EnumInit { tag, .. } => *tag == refine.variant,
+            ExprKind::FunctionCall { mangled: Some(mangled), .. } => *mangled == constructor,
+            _ => false,
+        };
+        if field.is_none() && built_here {
+            return;
+        }
+        let with_field = |path: String| match &field {
+            Some(field) => format!("{}.{}", path, field),
+            None => path,
+        };
+        if let Some(path) = place_path(value).map(with_field) {
+            if self.known.get(&path) == Some(&refine.variant) {
+                self.known_used.insert(path);
+                return;
+            }
+        }
+        diagnostic::throw(
+            format!("'{}' needs '{}' to be '{}' here, check it first, like in a `match` arm or with `is`",
+                function, with_field(place_name(value)), refine.variant),
+            Some(arg.span.clone()), &self.source);
+    }
+
+    /// Makes the places of the parameters with `is` [known](Sema::known) and
+    /// returns the checks the function `fn_name` starts with, for each like
+    /// `if expr.kind is not ExprKind::FunctionCall { panic(...) }`, unless
+    /// they're in its body already.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a variant fits no field of its parameter's type, or several.
+    fn refine_checks(&mut self, params: &mut [Param], fn_name: &str) -> Vec<Stmt> {
+        let mut checks = Vec::new();
+        for p in params.iter_mut() {
+            let Some(refine) = &mut p.refine else { continue };
+            let (field, enum_name) = self.refined_field(&p.ty, refine)
+                .unwrap_or_else(|message| diagnostic::throw(message, Some(refine.span.clone()), &self.source));
+            let span = refine.span.clone();
+            let mut place = Expr::new(ExprKind::Identifier(p.name.clone()), span.clone());
+            let mut path = p.name.clone();
+            if let Some(field) = field {
+                path = format!("{}.{}", path, field);
+                place = Expr::new(ExprKind::FieldAccess { object: Box::new(place), field }, span.clone());
+            }
+            self.known.insert(path.clone(), refine.variant.clone());
+            if std::mem::replace(&mut refine.inserted, true) {
+                continue;
+            }
+
+            let message = format!("'{}' needs '{}' to be '{}'", fn_name, path, refine.variant);
+            let fail = Expr::new(ExprKind::FunctionCall {
+                name: "panic".to_string(),
+                type_args: Vec::new(),
+                params: vec![Expr::new(ExprKind::StringLiteral(message), span.clone())],
+                receiver: None,
+                mangled: None,
+            }, span.clone());
+            let pattern = Pattern::EnumVariant { enum_name, variant: refine.variant.clone(), payload: None };
+            let is = Expr::new(ExprKind::Is { value: Box::new(place), pattern: Box::new(pattern) }, span.clone());
+            let check = Expr::new(ExprKind::If {
+                condition: Box::new(Expr::new(ExprKind::Not(Box::new(is)), span.clone())),
+                then_block: Block { stmts: vec![Stmt::new(StmtKind::Expression(fail), span.clone(), Type::Unknown)], value: None },
+                else_block: None,
+            }, span.clone());
+            checks.push(Stmt::new(StmtKind::Expression(check), span, Type::Unknown));
+        }
+        checks
+    }
+
+    /// The field of a parameter of type `ty` that has to be the variant of
+    /// `refine`, and that field's enum, like `kind` and `ExprKind` for
+    /// `expr: &Expression is FunctionCall`. No field for an enum parameter,
+    /// which is the variant itself.
+    ///
+    /// Returns the error if the variant fits no field of the parameter's type,
+    /// or several, see [`Refine`].
+    fn refined_field(&self, ty: &Type, refine: &Refine) -> Result<(Option<String>, String), String> {
+        let variant = &refine.variant;
+        let short = |name: &str| written_type(name).rsplit("::").next().unwrap_or(name).to_string();
+        // The enum written before the variant, like `ExprKind` in `is ExprKind::FunctionCall`, has to be the field's
+        let has_variant = |enum_name: &str| self.enums.get(enum_name).is_some_and(|variants| variants.iter().any(|(v, ..)| v == variant))
+            && refine.enum_name.as_ref().is_none_or(|written| *written == short(enum_name));
+        let enum_of = |ty: &Type| match without_refs(ty) {
+            Type::Enum(name) => Some(name.clone()),
+            _ => None,
+        };
+        let shown = written_type(&crate::analysis::show_type(without_refs(ty)));
+        let written_variant = match &refine.enum_name {
+            Some(enum_name) => format!("{}::{}", enum_name, variant),
+            None => variant.clone(),
+        };
+        let fields = match without_refs(ty) {
+            Type::Class(class) => self.classes.get(class).cloned().unwrap_or_default(),
+            // An enum parameter is the variant itself
+            Type::Enum(name) if refine.field.is_none() => {
+                if has_variant(name) {
+                    return Ok((None, name.clone()));
+                }
+                return Err(format!("'{}' has no variant '{}'", shown, written_variant));
+            }
+            _ => return Err(format!("'{}' is no class or enum, it has no variants for `is`", shown)),
+        };
+        match &refine.field {
+            Some(field) => {
+                let Some(found) = fields.iter().find(|f| f.name == *field) else {
+                    return Err(format!("'{}' has no field '{}'", shown, field));
+                };
+                match enum_of(&found.ty) {
+                    Some(enum_name) if has_variant(&enum_name) => Ok((Some(field.clone()), enum_name)),
+                    _ => Err(format!("'{}.{}' has no variant '{}'", shown, field, written_variant)),
+                }
+            }
+            None => {
+                let fitting: Vec<&Field> = fields.iter().filter(|f| enum_of(&f.ty).is_some_and(|e| has_variant(&e))).collect();
+                match fitting.as_slice() {
+                    [only] => Ok((Some(only.name.clone()), enum_of(&only.ty).expect("it fits, so it's an enum"))),
+                    [] => Err(format!("no field of '{}' has a variant '{}'", shown, written_variant)),
+                    several => Err(format!(
+                        "'{}' fits several fields of '{}' ({}), name the one, like `{}.{} is {}`",
+                        written_variant, shown, several.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "),
+                        shown, several[0].name, written_variant)),
+                }
+            }
+        }
     }
 
     /// Checks `value bind pattern ?? otherwise`. Unlike with `is`, the names of
@@ -1208,13 +1411,26 @@ impl Sema {
 
         self.pattern_owner = self.owner_of(value);
         self.check_pattern(pattern, &value_ty, span);
+        let known = known_place(value, pattern);
         if otherwise.is_none() && !self.patterns_cover(&value_ty, &[pattern]) {
-            let arm = MatchArm { pattern: pattern.clone(), block: Block { stmts: Vec::new(), value: None }, span: span.clone() };
-            let missing = self.missing_cases(&value_ty, &[arm]);
-            let unmatched = if missing.is_empty() { "every value".to_string() } else { missing.join(", ") };
-            diagnostic::throw(
-                format!("this pattern doesn't match {}, say what happens then with `??`, like `?? return`", unmatched),
-                Some(span.clone()), &self.source);
+            // A place known to be the pattern's variant, like a parameter with `is`, only needs its payload matched
+            let matches_known = known.as_ref().is_some_and(|(path, variant)|
+                self.known.get(path) == Some(variant) && self.covers_known_variant(&value_ty, variant, pattern));
+            if !matches_known {
+                let arm = MatchArm { pattern: pattern.clone(), block: Block { stmts: Vec::new(), value: None }, span: span.clone() };
+                let missing = self.missing_cases(&value_ty, &[arm]);
+                let unmatched = if missing.is_empty() { "every value".to_string() } else { missing.join(", ") };
+                diagnostic::throw(
+                    format!("this pattern doesn't match {}, say what happens then with `??`, like `?? return`", unmatched),
+                    Some(span.clone()), &self.source);
+            }
+            if let Some((path, _)) = &known {
+                self.known_used.insert(path.clone());
+            }
+        }
+        // Afterwards the place is known to be the variant, until the block ends
+        if let Some((path, variant)) = known {
+            self.known.insert(path, variant);
         }
     }
 
@@ -1222,7 +1438,19 @@ impl Sema {
     /// the scope again, the names they hid mean what they meant before.
     fn drop_is_bindings(&mut self, mark: usize) {
         while self.is_bindings.len() > mark {
-            let binding = self.is_bindings.pop().expect("there are more than `mark`");
+            let binding = match self.is_bindings.pop().expect("there are more than `mark`") {
+                IsBinding::Name(binding) => binding,
+                // Unless the place changed meanwhile, which keeps it unknown
+                IsBinding::Known(path, before) => {
+                    if self.known.contains_key(&path) {
+                        match before {
+                            Some(variant) => { self.known.insert(path, variant); }
+                            None => { self.known.remove(&path); }
+                        }
+                    }
+                    continue;
+                }
+            };
             let name = binding.name;
             match binding.scope {
                 Some(entry) => { self.scope.insert(name.clone(), entry); }
@@ -1653,7 +1881,7 @@ impl Sema {
     /// An error inside makes errors of the parts around it follow from it too.
     fn recover<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> Option<T> {
         let snapshot = Snapshot {
-            scope: self.scope.clone(), is_bindings: self.is_bindings.len(), method_target: self.method_target.clone(), moved: self.moved.clone(), borrowed: self.borrowed.clone(),
+            scope: self.scope.clone(), is_bindings: self.is_bindings.len(), known: self.known.clone(), method_target: self.method_target.clone(), moved: self.moved.clone(), borrowed: self.borrowed.clone(),
             binding_roots: self.binding_roots.clone(), pattern_owner: self.pattern_owner.clone(),
             borrowing: self.borrowing, field_object: self.field_object, expected_type: self.expected_type.clone(),
             current_return_type: self.current_return_type.clone(), loop_depth: self.loop_depth,
@@ -1680,6 +1908,7 @@ impl Sema {
         self.used_unknown.set(true);
         self.scope = snapshot.scope;
         self.is_bindings.truncate(snapshot.is_bindings);
+        self.known = snapshot.known;
         self.keep_is_bindings = false;
         // A call stopped by the error leaves its wanted type behind, it's not the next call's
         self.method_target = snapshot.method_target;
@@ -3601,6 +3830,7 @@ impl Sema {
                 }
                 self.check_type(&ty, &stmt_span);
                 self.scope.insert(name.clone(), (ty.clone(), *mutable));
+                self.forget_known_root(name);
                 // A new variable, even if an old one with the same name got moved or is a
                 // global the function only borrows
                 self.moved.remove(name.as_str());
@@ -3617,6 +3847,7 @@ impl Sema {
                 for (name, ty) in names.iter().zip(types) {
                     if name != "_" {
                         self.scope.insert(name.clone(), (ty, *mutable));
+                        self.forget_known_root(name);
                         self.moved.remove(name.as_str());
                         self.borrowed.remove(name.as_str());
                     }
@@ -3632,6 +3863,9 @@ impl Sema {
             StmtKind::While { condition, body } => {
                 // Names an `is` in the condition binds exist in the body only
                 let is_mark = self.is_bindings.len();
+                let known_before = self.known.clone();
+                let outer_used = std::mem::take(&mut self.known_used);
+                let outer_lost = std::mem::take(&mut self.known_lost);
                 self.keep_is_bindings = true;
                 self.check_condition(condition, "while condition");
                 let moved_before = self.moved.clone();
@@ -3643,6 +3877,20 @@ impl Sema {
                 if let Some(var) = self.moved.iter().find(|var| !moved_before.contains(*var)) {
                     SemanticError::MoveInLoop { var: var.clone(), span: stmt_span.clone() }.throw(&self.source);
                 }
+                // A place known before the loop that the body relies on and changes would
+                // be different in the next round
+                let used = std::mem::replace(&mut self.known_used, outer_used);
+                let lost = std::mem::replace(&mut self.known_lost, outer_lost);
+                let mut changed: Vec<&String> = used.intersection(&lost).filter(|path| known_before.contains_key(*path)).collect();
+                changed.sort();
+                if let Some(path) = changed.first() {
+                    diagnostic::throw(
+                        format!("this loop relies on '{}' being '{}' but changes it, so the next round couldn't. \
+                                 Check it inside the loop, like with `match` or `is`", path, known_before[*path]),
+                        Some(stmt_span.clone()), &self.source);
+                }
+                self.known_used.extend(used);
+                self.known_lost.extend(lost);
                 Type::Void
             }
             StmtKind::Break | StmtKind::Continue => {
@@ -3680,12 +3928,14 @@ impl Sema {
         let prev_scope = self.scope.clone();
         // A variable in the block can hide a global, which is only borrowed again afterwards
         let prev_borrowed = self.borrowed.clone();
+        let prev_known = self.known.clone();
         for stmt in body.iter_mut() {
             self.check_stmt(stmt);
         }
         self.moved.retain(|path| prev_scope.contains_key(path_root(path)));
         self.scope = prev_scope;
         self.borrowed = prev_borrowed;
+        self.keep_known_of(&prev_known);
     }
 
     /// Checks the arms of a match on a value of type `scrutinee_ty`.
@@ -3700,11 +3950,15 @@ impl Sema {
     ///
     /// Panics if a pattern doesn't fit the scrutinee, or a match used as a
     /// value breaks the rules above.
-    fn check_match_arms(&mut self, scrutinee_ty: &Type, arms: &mut Vec<MatchArm>, result: Option<(Option<Type>, Span)>) -> Type {
+    fn check_match_arms(&mut self, scrutinee: &Expr, scrutinee_ty: &Type, arms: &mut Vec<MatchArm>, result: Option<(Option<Type>, Span)>) -> Type {
         // Every arm starts with what was moved before the match. Afterwards a
         // variable counts as moved if any arm moved it, since that arm might have run.
         let moved_before = self.moved.clone();
         let mut moved_after = moved_before.clone();
+        // In an arm like `ExprKind::FunctionCall => ...` the scrutinee is known to be that variant.
+        // Afterwards only what every arm left known is
+        let known_before = self.known.clone();
+        let mut known_after = known_before.clone();
         let mut result_ty = result.as_ref().and_then(|(expected, _)| expected.clone());
         // A match inside an arm changes it
         let owner = self.pattern_owner.clone();
@@ -3714,10 +3968,15 @@ impl Sema {
             let prev_borrowed = self.borrowed.clone();
             let prev_roots = self.binding_roots.clone();
             self.moved = moved_before.clone();
+            self.known = known_before.clone();
             self.pattern_owner = owner.clone();
             self.check_pattern(&mut arm.pattern, scrutinee_ty, &arm.span);
+            if let Some((path, variant)) = known_place(scrutinee, &arm.pattern) {
+                self.known.insert(path, variant);
+            }
             let value_ty = result.is_some().then_some(&mut result_ty);
             self.check_value_block(&mut arm.block, value_ty, "arm", &arm.span);
+            known_after.retain(|path, variant| self.known.get(path) == Some(variant));
             // Variables declared in the arm are gone afterwards, and an arm leaving the function never gets there
             if !block_returns(&arm.block) {
                 moved_after.extend(self.moved.iter().filter(|path| prev_scope.contains_key(path_root(path))).cloned());
@@ -3727,6 +3986,7 @@ impl Sema {
             self.binding_roots = prev_roots;
         }
         self.moved = moved_after;
+        self.known = known_after;
 
         let Some((_, span)) = result else { return Type::Void };
         if !self.covers_every_case(scrutinee_ty, arms) {
@@ -3802,7 +4062,7 @@ impl Sema {
                     other => other,
                 };
                 self.pattern_owner = self.owner_of(scrutinee);
-                self.check_match_arms(&scrutinee_ty, arms, None);
+                self.check_match_arms(scrutinee, &scrutinee_ty, arms, None);
                 // Every variant of an enum and both bools need an arm, a case
                 // forgotten there is a mistake
                 let missing = self.missing_cases(&scrutinee_ty, arms);
@@ -3919,10 +4179,12 @@ impl Sema {
     fn check_branch(&mut self, block: &mut Block, result: Option<&mut Option<Type>>, span: &Span) {
         let prev_scope = self.scope.clone();
         let prev_borrowed = self.borrowed.clone();
+        let prev_known = self.known.clone();
         self.check_value_block(block, result, "branch", span);
         self.moved.retain(|path| prev_scope.contains_key(path_root(path)));
         self.scope = prev_scope;
         self.borrowed = prev_borrowed;
+        self.keep_known_of(&prev_known);
     }
 
     /// Checks `pattern` against a value of type `ty` and adds its names to the
@@ -4774,6 +5036,10 @@ impl Sema {
                 field_ty
             },
             ExprKind::Assignment { lhs, rhs } => {
+                // `expr.kind = ...` may change the variant of a parameter with `is`
+                if let Some(path) = place_path(lhs) {
+                    self.forget_known(&path);
+                }
                 if let ExprKind::Identifier(name) = &lhs.kind {
                     let (_, mutable) = self.scope.get(name).cloned()
                         .unwrap_or_else(|| SemanticError::UnknownIdentifier {
@@ -5044,7 +5310,7 @@ impl Sema {
                     other => other,
                 };
                 self.pattern_owner = self.owner_of(scrutinee);
-                self.check_match_arms(&scrutinee_ty, arms, Some((expected.clone(), span.clone())))
+                self.check_match_arms(scrutinee, &scrutinee_ty, arms, Some((expected.clone(), span.clone())))
             }
             ExprKind::Is { value, pattern } => self.check_is(value, pattern, &span),
             // The parser only makes it after `??`, which becomes a match before getting here
@@ -5355,6 +5621,10 @@ impl Sema {
                                     context: "function argument",
                                 }.throw(&self.source);
                             }
+                            if let Some(refine) = &def.refine {
+                                let function = self.written_name(name);
+                                self.check_refined_argument(arg, &def.ty, refine, &function);
+                            }
                         }
                         None if def.value.is_none() => {
                             SemanticError::MissingArgument {
@@ -5365,6 +5635,14 @@ impl Sema {
                         }
                         None => {}
                     }
+                }
+                // What a `mut &` parameter or a method changing `self` gets may have another variant afterwards
+                let changed = arg_defs.iter().zip(params.iter())
+                    .filter(|(def, _)| def.mutable && matches!(def.ty, Type::Ref(_)))
+                    .map(|(_, arg)| arg)
+                    .chain(receiver.as_deref().filter(|_| defs.first().is_some_and(|p| p.name == "self" && p.mutable)));
+                let changed: Vec<String> = changed.filter_map(place_path).collect();                for path in changed {
+                    self.forget_known(&path);
                 }
                 // The extra arguments of a C function get C's types, strings are only read
                 for arg in params.iter_mut().skip(arg_defs.len()) {
@@ -6120,6 +6398,8 @@ impl Sema {
         // `Unknown` until the first `return` or the value says it
         let prev_return = std::mem::replace(&mut self.current_return_type, Some(expected_ret.unwrap_or(Type::Unknown)));
         let prev_in_lambda = std::mem::replace(&mut self.in_lambda, true);
+        // A lambda can run later, when the places known here may have changed
+        let prev_known = std::mem::take(&mut self.known);
         for (param, ty) in params.iter().zip(&param_types) {
             self.scope.insert(param.name.clone(), (ty.clone(), false));
             self.moved.retain(|path| path_root(path) != param.name);
@@ -6177,6 +6457,7 @@ impl Sema {
         self.loop_depth = prev_loops;
         self.current_return_type = prev_return;
         self.in_lambda = prev_in_lambda;
+        self.known = prev_known;
 
         let mut names: Vec<String> = used.into_iter().collect();
         names.sort();
@@ -6520,6 +6801,12 @@ impl Sema {
                         self.borrowed.remove(&p.name);
                     }
                 }
+                let prev_known = std::mem::take(&mut self.known);
+                if let Some(stmts) = body.as_mut() {
+                    let fn_name = name.rsplit("::").next().unwrap_or(name).to_string();
+                    let checks = self.refine_checks(params, &fn_name);
+                    stmts.splice(0..0, checks);
+                }
                 // Loops around the declaration don't continue into the function
                 let prev_loops = std::mem::take(&mut self.loop_depth);
                 // An `if` or `match` at the end gives the value to return, unless its arms return
@@ -6556,6 +6843,7 @@ impl Sema {
                 // constructor gives its object by itself
                 if let (Some(stmts), false, false) = (body.as_ref(), ret == Type::Void, is_ctor) {
                     if !returns_always(stmts) {
+                        self.known = prev_known;
                         self.loop_depth = prev_loops;
                         self.scope = prev_scope;
                         self.moved = prev_moved;
@@ -6571,6 +6859,7 @@ impl Sema {
                         );
                     }
                 }
+                self.known = prev_known;
                 self.loop_depth = prev_loops;
                 self.scope = prev_scope;
                 self.moved = prev_moved;
@@ -7057,6 +7346,30 @@ fn place_name(expr: &Expr) -> String {
         ExprKind::Deref(inner) => place_name(inner),
         _ => "value".to_string(),
     }
+}
+
+/// The place `expr` is, like `expr.kind`, if it's a variable or a field of
+/// one. Places can be [known](Sema::known) to hold a variant.
+fn place_path(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Identifier(name) => Some(name.clone()),
+        ExprKind::FieldAccess { object, field } => Some(format!("{}.{}", place_path(object)?, field)),
+        ExprKind::Deref(inner) | ExprKind::Ref(inner) => place_path(inner),
+        _ => None,
+    }
+}
+
+/// The place `value` and the variant it's known to be where `pattern`
+/// matched it, like `expr.kind` and `FunctionCall` for
+/// `expr.kind is ExprKind::FunctionCall(..)`. Not if a name of the pattern
+/// hides the place's variable, like in `e is Some(e)`.
+fn known_place(value: &Expr, pattern: &Pattern) -> Option<(String, String)> {
+    let Pattern::EnumVariant { variant, .. } = pattern else { return None };
+    let path = place_path(value)?;
+    if pattern.names().iter().any(|name| name == path_root(&path)) {
+        return None;
+    }
+    Some((path, variant.clone()))
 }
 
 /// Whether `body`, a constructor's, assigns the field `field` somewhere, like

@@ -43,6 +43,15 @@ pub class Context {
   pub func array_type(&self, ty: Type, len: uint64) -> ArrayType {
     return ArrayType::new(ty, len);
   }
+
+  pub func struct_name(&self, name: String) -> Type {
+    return LLVMGetTypeByName2(self.ref, name);
+  }
+
+  pub func create_struct(&self, name: String, fields: &[Type]) {
+    let ty = LLVMStructCreateNamed(self.ref, name);
+    LLVMStructSetBody(ty, fields, fields.len() as uint32, 0);
+  }
 }
 
 pub extern type LLVMModuleRef;
@@ -128,6 +137,14 @@ pub extern type Builder: LLVMBuilderRef {
     LLVMBuildBr(self, dest);
   }
 
+  pub func build_unreachable(&self) {
+    LLVMBuildUnreachable(self);
+  }
+
+  pub func build_phi(&self, ty: Type) -> LLVMValueRef {
+    return LLVMBuildPhi(self, ty, "val");
+  }
+
   pub func build_return(&self, value: Option<LLVMValueRef>) -> LLVMValueRef {
     return match value {
       Some(val) => LLVMBuildRet(self, val)
@@ -155,6 +172,10 @@ pub extern type Builder: LLVMBuilderRef {
     return LLVMBuildSDiv(self, lhs, rhs, name);
   }
 
+  pub func build_udiv(&self, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
+    return LLVMBuildUDiv(self, lhs, rhs, name);
+  }
+
   pub func build_icmp(&self, predicate: int32, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
     return LLVMBuildICmp(self, predicate, lhs, rhs, name);
   }
@@ -163,8 +184,8 @@ pub extern type Builder: LLVMBuilderRef {
     return LLVMBuildSRem(self, lhs, rhs, name);
   }
 
-  pub func build_eq(&self, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
-    return LLVMBuildSRem(self, lhs, rhs, name);
+  pub func build_umod(&self, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
+    return LLVMBuildURem(self, lhs, rhs, name);
   }
 
   pub func build_neg(&self, value: LLVMValueRef, name: String) -> LLVMValueRef {
@@ -463,6 +484,7 @@ pub extern func LLVMFunctionType(ret: Type, params: &[Type], count: uint32, vari
 pub extern func LLVMStructTypeInContext(context: LLVMContextRef, elements: &[Type], count: uint32, packed: int32) -> StructType;
 pub extern func LLVMStructCreateNamed(context: LLVMContextRef, name: String) -> StructType;
 pub extern func LLVMStructSetBody(ty: StructType, elements: &[Type], count: uint32, packed: int32);
+pub extern func LLVMGetTypeByName2(context: LLVMContextRef, name: String) -> StructType;
 pub extern func LLVMTypeOf(value: LLVMValueRef) -> Type;
 pub extern func LLVMGetReturnType(fn_type: FunctionType) -> Type;
 pub extern func LLVMGetTypeKind(ty: Type) -> int32;   // 0 is LLVMVoidTypeKind

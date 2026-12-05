@@ -39,16 +39,17 @@ pub class Expression {
       ExprKind::BinaryExpr(lhs, op, rhs) => {
         let l = lhs.codegen(ctx) ?? return None;
         let r = rhs.codegen(ctx) ?? return None;
+        let signed = lhs.ty is Type::Int(_, true);
         return match op {
           BinaryOp::Add   => ctx.builder.build_add(l, r, "add"),
           BinaryOp::Sub   => ctx.builder.build_sub(l, r, "sub"),
           BinaryOp::Mul   => ctx.builder.build_mul(l, r, "mul"),
-          BinaryOp::Div   => ctx.builder.build_div(l, r, "div"),
-          BinaryOp::Rem   => ctx.builder.build_mod(l, r, "mod"),
-          BinaryOp::Lt    => ctx.builder.build_icmp(CompareOp::SLT.to_int(), l, r, "lt"),
-          BinaryOp::LtEq  => ctx.builder.build_icmp(CompareOp::SLE.to_int(), l, r, "lt"),
-          BinaryOp::Gt    => ctx.builder.build_icmp(CompareOp::SGT.to_int(), l, r, "gt"),
-          BinaryOp::GtEq  => ctx.builder.build_icmp(CompareOp::SGE.to_int(), l, r, "lt"),
+          BinaryOp::Div   => signed ? ctx.builder.build_div(l, r, "div") : ctx.builder.build_udiv(l, r, "div"),
+          BinaryOp::Rem   => signed ? ctx.builder.build_mod(l, r, "mod") : ctx.builder.build_umod(l, r, "mod"),
+          BinaryOp::Lt    => ctx.builder.build_icmp((signed ? CompareOp::SLT : CompareOp::ULT).to_int(), l, r, "lt"),
+          BinaryOp::LtEq  => ctx.builder.build_icmp((signed ? CompareOp::SLE : CompareOp::ULE).to_int(), l, r, "ltEq"),
+          BinaryOp::Gt    => ctx.builder.build_icmp((signed ? CompareOp::SGT : CompareOp::UGT).to_int(), l, r, "gt"),
+          BinaryOp::GtEq  => ctx.builder.build_icmp((signed ? CompareOp::SGE : CompareOp::UGE).to_int(), l, r, "gtEq"),
           BinaryOp::Eq    => ctx.builder.build_icmp(CompareOp::EQ.to_int(), l, r, "eq"),
           BinaryOp::NotEq => ctx.builder.build_icmp(CompareOp::NEQ.to_int(), l, r, "eq"),
         };
@@ -71,16 +72,30 @@ pub class Expression {
         ctx.builder.build_conditional_branch(condition, then_bb, else_bb);
 
         ctx.builder.position_at_end(then_bb);
-        if_case.codegen_branch(ctx, merge_bb);
+        let if_branch: Branch = if_case.codegen_branch(ctx, merge_bb);
 
+        mut else_branch = Branch(None, else_bb, false);
         ctx.builder.position_at_end(else_bb);
-        if else_case is Some(block) 
-          block.codegen_branch(ctx, merge_bb);
-        else 
+        if else_case is Some(block) {
+          else_branch = block.codegen_branch(ctx, merge_bb);
+        } else {
           ctx.builder.build_br(merge_bb);
+        }
 
         ctx.builder.position_at_end(merge_bb);
-        return None;
+        if if_branch.terminated && else_branch.terminated
+          ctx.builder.build_unreachable();
+
+        if self.ty == type::Type::Void 
+          return None;
+        
+        let phi = ctx.builder.build_phi(self.ty.to_llvm(ctx));
+        if if_branch.value is Some(v)
+          ctx.add_incoming(phi, &[v], &[if_branch.end], 1);
+        if else_branch.value is Some(v)
+          ctx.add_incoming(phi, &[v], &[else_branch.end], 1);
+
+        return phi;
       },
 
       ExprKind::Identifier(name) => {
@@ -234,18 +249,34 @@ pub class Block {
 
   pub func codegen_body(&self, ctx: &CodegenContext) -> Option<LLVMValueRef> {
     for stmt in self.stmts {
+      if ctx.builder.get_insert_block().has_terminator()
+        break;
       stmt.codegen(ctx);
     }
 
+    if ctx.builder.get_insert_block().has_terminator()
+      return None;
     if self.value is Some(value) 
       return value.codegen(ctx);
 
     return None;
   }
 
-  pub func codegen_branch(&self, ctx: &CodegenContext, next: BasicBlock) {
-    self.codegen_body(ctx);
-    if !ctx.builder.get_insert_block().has_terminator() 
-      ctx.builder.build_br(next);
+  /// Codegen an conditional branch by its body and optional terminator
+  /// Returns if the branch was terminated
+  pub func codegen_branch(&self, ctx: &CodegenContext, next: BasicBlock) -> Branch {
+    let value = self.codegen_body(ctx);
+    let end = ctx.builder.get_insert_block();
+    if end.has_terminator() 
+      return Branch(value, end, true);
+
+    ctx.builder.build_br(next);
+    return Branch(value, end, false);
   }
+}
+
+pub class Branch {
+  pub value: Option<LLVMValueRef>;
+  pub end: BasicBlock;
+  pub terminated: bool;
 }

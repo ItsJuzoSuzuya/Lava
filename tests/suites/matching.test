@@ -403,6 +403,28 @@ print(a is Some(w) ? w : -1);
 --- output
 7
 
+=== is not negates is
+import std::option::{Option};
+let a: Option<int32> = Some(7);
+print(a is not None);
+print(a is not Some(_));
+if a is not None && true {
+  print("some");
+}
+--- output
+true
+false
+some
+
+=== is not binding isn't visible
+import std::option::{Option};
+let a: Option<int32> = Some(7);
+if a is not Some(v) {
+  print(v);
+}
+--- error
+unknown identifier 'v'
+
 === is binding isn't visible after ||
 import std::option::{Option};
 let a: Option<int32> = Some(7);

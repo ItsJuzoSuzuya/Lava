@@ -49,6 +49,9 @@ pub class Program {
 
     for module in asts {
       for stmt in module {
+        if self.context.builder.get_insert_block().has_terminator()  
+            && stmt.kind is not StmtKind::Declaration              
+          continue;
         stmt.codegen(self.context);
       }
     }

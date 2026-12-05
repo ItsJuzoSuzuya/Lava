@@ -1,28 +1,37 @@
-import statement;
 import std::vector::{Vector};
 import type;
-import token;
 import expression;
-import llvm;
-import codegen_ctx;
 import std::option::{Option};
+import statement;
+import span;
 
 pub class Declaration {
   pub ty: DeclarationType;
   pub name: String;
-  pub body: Block;
+  pub span: Span;
 }
 
 pub enum DeclarationType {
   Function => {
     args: Vector<FuncArg>,
-    return_ty: Option<type::Type>,
+    block: Block,
+    return_ty: Option<Type>,
+  }
+  Class => {
+    fields: Vector<Field>,
+    methods: Vector<Declaration>
   }
 }
 
 pub class FuncArg {
   pub name: String;
-  pub type: type::Type;
+  pub type: Type;
+}
+
+pub class Field {
+  pub name: String;
+  pub type: Type;
+  pub default: Option<Expression>;
 }
 
 

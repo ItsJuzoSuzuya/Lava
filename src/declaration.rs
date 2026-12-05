@@ -189,6 +189,7 @@ impl Declare for Declaration {
                             ty_span: ty_span.clone(),
                             value: None,
                             mutable: false,
+                            refine: None,
                         }])
                     };
                     let fn_type = Type::Enum(name.to_string()).to_fn_type(&param_types, ctx);

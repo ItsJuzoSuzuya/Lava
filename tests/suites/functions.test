@@ -368,3 +368,186 @@ func f() -> int32 {
 print(f());
 --- error
 this function returns 'int32', so 'return' needs a value
+
+=== a parameter with is needs no ?? on bind
+enum Kind {
+  Call => int32,
+  Name => String,
+}
+class Node {
+  pub kind: Kind = kind;
+  Constructor(kind: Kind);
+}
+func call_arg(n: &Node is Call) -> int32 {
+  n.kind bind Kind::Call(arg);
+  return arg;
+}
+func named_field(n: &Node.kind is Kind::Call) -> int32 {
+  n.kind bind Kind::Call(arg);
+  return arg;
+}
+func enum_param(k: Kind is Name) -> String {
+  k bind Kind::Name(text);
+  return text;
+}
+func passes_on(n: &Node is Call) -> int32 {
+  return call_arg(n);
+}
+let a = Node(Kind::Call(7));
+match a.kind {
+  Kind::Call => {
+    print(call_arg(&a));
+    print(named_field(&a));
+    print(passes_on(&a));
+  }
+  _ => {}
+}
+if a.kind is Kind::Call(_) && call_arg(&a) > 5 {
+  print("big");
+}
+a.kind bind Kind::Call(_) ?? return 1;
+print(call_arg(&a));
+print(enum_param(Kind::Name("hi")));
+--- output
+7
+7
+7
+big
+7
+hi
+
+=== a parameter with is needs its argument checked
+enum Kind {
+  Call => int32,
+  Name => String,
+}
+class Node {
+  pub kind: Kind = kind;
+  Constructor(kind: Kind);
+}
+func call_arg(n: &Node is Call) -> int32 {
+  n.kind bind Kind::Call(arg);
+  return arg;
+}
+let b = Node(Kind::Name("x"));
+print(call_arg(&b));
+--- error
+'call_arg' needs 'b.kind' to be 'Call' here
+
+=== a checked argument is unknown after the match
+enum Kind {
+  Call => int32,
+  Name => String,
+}
+class Node {
+  pub kind: Kind = kind;
+  Constructor(kind: Kind);
+}
+func call_arg(n: &Node is Call) -> int32 {
+  n.kind bind Kind::Call(arg);
+  return arg;
+}
+let b = Node(Kind::Call(1));
+match b.kind {
+  Kind::Call => print(call_arg(&b)),
+  _ => {}
+}
+print(call_arg(&b));
+--- error
+'call_arg' needs 'b.kind' to be 'Call' here
+
+=== a checked argument is unknown after assigning it
+enum Kind {
+  Call => int32,
+  Name => String,
+}
+class Node {
+  pub kind: Kind = kind;
+  Constructor(kind: Kind);
+}
+func call_arg(n: &Node is Call) -> int32 {
+  n.kind bind Kind::Call(arg);
+  return arg;
+}
+mut b = Node(Kind::Call(1));
+if b.kind is Kind::Call(_) {
+  b.kind = Kind::Name("x");
+  print(call_arg(&b));
+}
+--- error
+'call_arg' needs 'b.kind' to be 'Call' here
+
+=== a loop can't rely on a checked argument it changes
+enum Kind {
+  Call => int32,
+  Name => String,
+}
+class Node {
+  pub kind: Kind = kind;
+  Constructor(kind: Kind);
+}
+func call_arg(n: &Node is Call) -> int32 {
+  n.kind bind Kind::Call(arg);
+  return arg;
+}
+mut b = Node(Kind::Call(1));
+b.kind bind Kind::Call(_) ?? return 1;
+mut i = 0;
+while i < 2 {
+  print(call_arg(&b));
+  b.kind = Kind::Name("x");
+  i = i + 1;
+}
+--- error
+this loop relies on 'b.kind' being 'Call' but changes it
+
+=== assigning a parameter with is needs ?? again
+enum Kind {
+  Call => int32,
+  Name => String,
+}
+class Node {
+  pub kind: Kind = kind;
+  Constructor(kind: Kind);
+}
+func f(mut n: &Node is Call) {
+  n.kind = Kind::Name("now");
+  n.kind bind Kind::Call(arg);
+}
+--- error
+this pattern doesn't match Kind::Name(..)
+
+=== passing a parameter with is as mut & needs ?? again
+enum Kind {
+  Call => int32,
+  Name => String,
+}
+func change(mut k: &Kind) {}
+func f(mut k: Kind is Call) {
+  change(&k);
+  k bind Kind::Call(x);
+}
+--- error
+this pattern doesn't match Kind::Name(..)
+
+=== is on a parameter whose variant fits several fields needs the field
+enum Kind {
+  Call => int32,
+  Name => String,
+}
+class Two {
+  pub a: Kind = a;
+  pub b: Kind = b;
+  Constructor(a: Kind, b: Kind);
+}
+func f(t: &Two is Call) {}
+--- error
+'Call' fits several fields of 'Two' (a, b), name the one, like `Two.a is Call`
+
+=== is on a parameter with an unknown variant
+enum Kind {
+  Call => int32,
+}
+func f(k: Kind is Nope) {}
+--- error
+'Kind' has no variant 'Nope'

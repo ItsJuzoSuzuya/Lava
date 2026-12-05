@@ -10,7 +10,7 @@ syn keyword lavaConditional if else match
 syn keyword lavaRepeat      while
 " `value is pattern`, `value bind pattern`, and `in` of `for item in items`, also
 " `for (a, b) in pairs`. Elsewhere `in` is a name like any other
-syn keyword lavaWordOp      is bind
+syn keyword lavaWordOp      is not bind
 " Starts at `in` itself, a match starting at `for` would lose to the keyword `for`
 syn match   lavaWordOp      "\(\<for\s[^{]\{-}\s\)\@<=in\>"
 syn keyword lavaStatement   return break continue

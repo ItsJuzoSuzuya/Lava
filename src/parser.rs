@@ -1,6 +1,6 @@
 use std::{collections::HashMap, mem::discriminant};
 
-use crate::{declaration::{Declaration, DeclarationKind, Extern, ExternItem, TypeParam, Visibility}, diagnostic, expression::{Block, Expr, ExprKind, LambdaParam, ListRest, MatchArm, Pattern, prelude_variant_enum}, field::Field, lexer::{LexError, LexErrorKind, Lexer}, param::Param, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
+use crate::{declaration::{Declaration, DeclarationKind, Extern, ExternItem, TypeParam, Visibility}, diagnostic, expression::{Block, Expr, ExprKind, LambdaParam, ListRest, MatchArm, Pattern, prelude_variant_enum}, field::Field, lexer::{LexError, LexErrorKind, Lexer}, param::{Param, Refine}, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
 
 /// Errors that can occur while parsing a source file.
 enum ParseError {
@@ -9,6 +9,9 @@ enum ParseError {
     UnexpectedEOF { span: Span, context: &'static str },
     UnexpectedToken { expected: Token, got: Token, span: Span, context: &'static str },
     ExpectedDeclaration { got: Token, span: Span, context: &'static str },
+    /// An `if` without braces holding another `if` with an `else`, like
+    /// `if a if b x(); else y();`: which `if` the `else` belongs to isn't clear.
+    AmbiguousElse { span: Span },
     Lex(LexError),
 }
 
@@ -33,6 +36,8 @@ impl ParseError {
                 (format!("expected '{}' {}, got '{}'", expected, context, got), span),
             ParseError::ExpectedDeclaration { got, span, context } =>
                 (format!("expected declaration {}, got '{}'", context, got), span),
+            ParseError::AmbiguousElse { span } =>
+                ("this 'if' is the branch of an 'if' without braces, so it's unclear which one its 'else' belongs to, add braces".to_string(), span),
             ParseError::Lex(LexError { kind, span }) => {
                 let message = match kind {
                     LexErrorKind::UnexpectedChar(c)      => format!("unexpected character '{}'", c),
@@ -344,6 +349,13 @@ impl Parser {
         let condition = self.parse_condition();
 
         let then_block = self.parse_branch();
+
+        // `if a if b x(); else y();`: the `else` could belong to either `if`
+        if let [Stmt { kind: StmtKind::Expression(inner), span, .. }] = then_block.stmts.as_slice()
+            && let ExprKind::If { else_block: Some(_), .. } = &inner.kind
+        {
+            ParseError::AmbiguousElse { span: span.clone() }.throw(&self.lexer.source)
+        }
 
         let else_block = if matches!(self.peek().0, Token::Else) {
             self.consume(); // 'else'
@@ -1491,7 +1503,7 @@ impl Parser {
         // Every field without a default is a parameter of the same name, and gets its value
         let mut params = Vec::new();
         for field in fields.iter_mut().filter(|f| f.value.is_none()) {
-            params.push(Param { name: field.name.clone(), ty: field.ty.clone(), ty_span: field.ty_span.clone(), value: None, mutable: false });
+            params.push(Param { name: field.name.clone(), ty: field.ty.clone(), ty_span: field.ty_span.clone(), value: None, mutable: false, refine: None });
             field.value = Some(Box::new(Expr::new(ExprKind::Identifier(field.name.clone()), field.ty_span.clone())));
         }
         match from_fields {
@@ -1984,16 +1996,22 @@ impl Parser {
                 ty_span: first_param.span,
                 value: None,
                 mutable,
+                refine: None,
             };
         }
 
 
         self.expect(Token::Colon, "after parameter name");
         let (ty, ty_span) = self.parse_type();
+        let refine = self.parse_refine();
 
         let mut default_value = None;
         if matches!(self.peek().0, Token::Assign) {
-            self.consume(); // consume '='
+            let (_, span) = self.next_token(); // '='
+            if refine.is_some() {
+                diagnostic::throw("a parameter with `is` can't have a default value, the caller has to pass a checked one",
+                    Some(span), &self.lexer.source);
+            }
             default_value = Some(Box::new(self.next_expression()));
         }
 
@@ -2003,7 +2021,45 @@ impl Parser {
             ty_span,
             value: default_value,
             mutable,
+            refine,
         }
+    }
+
+    /// Parses the variant a parameter has to be after its type, like
+    /// `is FunctionCall` in `expr: &Expression is FunctionCall`, with the field
+    /// before it if written, like `.kind` in `Expression.kind is FunctionCall`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a field isn't followed by `is`, or `is` not by a variant.
+    fn parse_refine(&mut self) -> Option<Refine> {
+        let field = if matches!(self.peek().0, Token::Dot) {
+            self.consume(); // '.'
+            let ExprKind::Identifier(field) = self.next_identifier("as field of the parameter's type").kind else { unreachable!() };
+            if !matches!(self.peek().0, Token::Is) {
+                diagnostic::throw(format!("expected `is` and a variant after '.{}', like `.{} is Variant`", field, field),
+                    Some(self.peek().1), &self.lexer.source);
+            }
+            Some(field)
+        } else {
+            None
+        };
+        if !matches!(self.peek().0, Token::Is) {
+            return None;
+        }
+        self.consume(); // 'is'
+        let first = self.next_identifier("as variant after 'is'");
+        let span = first.span.clone();
+        let ExprKind::Identifier(first) = first.kind else { unreachable!() };
+        // `is ExprKind::FunctionCall` names the enum too
+        let (enum_name, variant) = if matches!(self.peek().0, Token::ColonColon) {
+            self.consume(); // '::'
+            let ExprKind::Identifier(variant) = self.next_identifier("as variant after '::'").kind else { unreachable!() };
+            (Some(first), variant)
+        } else {
+            (None, first)
+        };
+        Some(Refine { field, enum_name, variant, span, inserted: false })
     }
 
 
@@ -2368,12 +2424,20 @@ impl Parser {
             if precedence < min_precedence {
                 break;
             }
-            // `value is pattern` has a pattern on its right, no expression
+            // `value is pattern` has a pattern on its right, no expression.
+            // `value is not pattern` is `!(value is pattern)`
             if matches!(self.peek().0, Token::Is) {
                 self.consume();
+                let negated = matches!(self.peek().0, Token::Not);
+                if negated {
+                    self.consume();
+                }
                 let (pattern, _) = self.parse_pattern();
                 let span = lhs.span.clone();
-                lhs = Expr::new(ExprKind::Is { value: Box::new(lhs), pattern: Box::new(pattern) }, span);
+                lhs = Expr::new(ExprKind::Is { value: Box::new(lhs), pattern: Box::new(pattern) }, span.clone());
+                if negated {
+                    lhs = Expr::new(ExprKind::Not(Box::new(lhs)), span);
+                }
                 continue;
             }
             let (op, _) = self.next_token();

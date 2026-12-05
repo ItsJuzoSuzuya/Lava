@@ -714,3 +714,34 @@ for x of y {
 }
 --- error
 expected 'in' after the variable of a for loop, got 'of'
+
+=== an else after an if inside an if without braces is ambiguous
+let a = true;
+let b = false;
+if a
+  if b print(1);
+  else print(2);
+--- error
+this 'if' is the branch of an 'if' without braces, so it's unclear which one its 'else' belongs to, add braces
+
+=== an else if chain inside an if without braces is ambiguous
+let a = true;
+let b = false;
+if a
+  if b print(1);
+  else if !b print(2);
+  else print(3);
+--- error
+this 'if' is the branch of an 'if' without braces, so it's unclear which one its 'else' belongs to, add braces
+
+=== an if inside an if without braces and without else is fine
+let a = true;
+let b = true;
+if a
+  if b print(1);
+if a print(3);
+else if b print(4);
+else print(5);
+--- output
+1
+3

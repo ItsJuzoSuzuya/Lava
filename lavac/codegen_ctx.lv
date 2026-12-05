@@ -43,6 +43,10 @@ pub class CodegenContext {
     LLVMInitializeX86AsmPrinter();
   }
 
+  pub func type_of(&self, value: LLVMValueRef) -> Type {
+    return LLVMTypeOf(value);
+  }
+
   pub func build_entry(&self) {
     let i32_type = self.context.int_type(32);
     let ptr_type = self.context.ptr_type(AddressSpace::default());
@@ -64,6 +68,10 @@ pub class CodegenContext {
     return LLVMGetTypeKind(LLVMGetReturnType(ty)) == 0 
       ? None
       : return_val_ref;
+  }
+
+  pub func add_incoming(&self, phi: LLVMValueRef, values: &[LLVMValueRef], blocks: &[LLVMBasicBlockRef], count: uint32) {
+    LLVMAddIncoming(phi, values, blocks, count);
   }
 
   /// Defines C's printf function.

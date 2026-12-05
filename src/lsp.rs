@@ -1326,7 +1326,7 @@ fn item(index: &Index, def: usize) -> Value {
 
 const KEYWORDS: &[&str] = &[
     "as", "bind", "break", "class", "Constructor", "continue", "else", "enum", "extern", "false", "for", "func", "if", "impl", "import", "is", "let",
-    "match", "mut", "print", "pub", "return", "self", "trait", "true", "while",
+    "match", "mut", "not", "print", "pub", "return", "self", "trait", "true", "while",
 ];
 
 const TYPES: &[&str] = &[

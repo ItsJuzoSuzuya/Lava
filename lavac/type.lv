@@ -2,10 +2,6 @@ import std::option::{Option};
 import llvm;
 import codegen_ctx;
 import std::string::{Print};
-import expression;
-import diagnostic;
-import std::result::{Result};
-import span;
 
 pub enum Type {
   Array => {
@@ -58,7 +54,7 @@ pub enum Type {
     match self {
       Type::Array(type, length) => ctx.context.array_type(type.to_llvm(ctx), length),
       Type::Boolean => ctx.context.bool_type(),   // i1
-      Type::Class(name) => panic("classes aren't supported in codegen yet: " + name),
+      Type::Class(name) => ctx.context.struct_name(name)
       Type::Error => panic("No llvm type for 'Type::Error'")
       Type::Int(bits, signed) => ctx.context.int_type(bits, signed),
       Type::Unchecked => panic("internal error: an unchecked type reached codegen"),

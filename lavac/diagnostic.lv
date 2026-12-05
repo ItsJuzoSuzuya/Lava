@@ -70,6 +70,10 @@ pub enum ParseError {
   },
   InvalidBinaryOperation => Token,
   Lex => LexError,
+  StatementNotAllowed => {
+    context: String,
+    span: Span
+  },
   UnexpectedEOF => Token,
   UnexpectedToken => {
     got: Token, 
@@ -85,6 +89,7 @@ pub enum ParseError {
       ParseError::FeatureNotImplemented(feature, _) => feature + " is not implemented yet!"
       ParseError::InvalidBinaryOperation(token) => "Provided an invalid token as operator for binary expression: " + token.kind.to_string()
       ParseError::Lex(err) => "Lexing failed: " + err.message()
+      ParseError::StatementNotAllowed(context, _) => "This statement is not allowed " + context
       ParseError::UnexpectedEOF(_) => "Unexpected end of file" 
       ParseError::UnexpectedToken(got, expected) => "Unexpected token: '" + got.kind.to_string() + "', expected: '"  + expected.to_string() + "'"
     }
@@ -99,6 +104,7 @@ pub enum ParseError {
       ParseError::FeatureNotImplemented(_, span) => span
       ParseError::InvalidBinaryOperation(token) => token.span
       ParseError::Lex(err) => err.span()
+      ParseError::StatementNotAllowed(_, span) => span
       ParseError::UnexpectedEOF(token) => token.span
       ParseError::UnexpectedToken(got, _) => got.span
     }
@@ -146,6 +152,10 @@ pub enum SemanticError {
     function: String, 
     ty: type::Type, 
     span: Span 
+  }
+  ReturnValueMissing => {      
+    ty: type::Type,
+    span: Span
   },
   MixedSignedness => {
     expr: String,
@@ -192,6 +202,7 @@ pub enum SemanticError {
       SemanticError::IntUnfit(value, ty, _) => "'" + value + "' doesn't fit into '" + ty.to_string() + "'"
       SemanticError::InvalidUnary(op, ty, _) => "'" + op.to_string() + "' can't be used on '" + ty.to_string() + "'"
       SemanticError::MissingReturn(function, ty, _) => "'" + function + "' doesn't return '" + ty.to_string() + "'"
+      SemanticError::ReturnValueMissing(ty, _) => "function must return with '" + ty.to_string() + "'"
       SemanticError::MixedSignedness(expr, _) => "can't combine signed and unsigned values in '" + expr + "', convert one with 'as'"
       SemanticError::NotImplementedYet(feature, _) => feature + " not implemented yet"
       SemanticError::ReassignToImmutableVariable(var, _) => "'" + var + "' can't be changed, declare it with `mut`"
@@ -217,6 +228,7 @@ pub enum SemanticError {
       SemanticError::InvalidUnary(_,_,span) => span
       SemanticError::InvalidOperands(_, _, _, span) => span
       SemanticError::MissingReturn(_, _, span) => span
+      SemanticError::ReturnValueMissing(_, span) => span
       SemanticError::MixedSignedness(_,span) => span
       SemanticError::NotImplementedYet(_, span) => span
       SemanticError::ReassignToImmutableVariable(_, span) => span

@@ -1,12 +1,14 @@
-let a = 20;
-
-func add(a: int32, b: int32) -> int32 {
-  if true {
-    return a + b;
-  }
+func hello() {
+  print(2);
 }
 
-print(add(2,1));
+hello();
+
+class Pip {
+  x: int32;
+}
+
+let y = Pip(2);
 
 return 1;
 
