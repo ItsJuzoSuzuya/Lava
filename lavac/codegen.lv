@@ -5,5 +5,5 @@ import std::option::{Option};
 import span;
 
 pub trait Codegen {
-  pub func codegen(&self, mut ctx: &CodegenContext) -> Option<LLVMValueRef>;
+  pub func codegen(&self, mut ctx: &CodegenContext) -> Option<Value>;
 }

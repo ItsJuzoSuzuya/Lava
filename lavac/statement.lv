@@ -44,7 +44,7 @@ pub class Statement {
 }
 
 impl Codegen for Statement {
-  pub func codegen(self, mut ctx: &CodegenContext) -> Option<LLVMValueRef> {
+  pub func codegen(self, mut ctx: &CodegenContext) -> Option<Value> {
     match self.kind {
       StmtKind::Assignment(var, val) => {
         let v = val.codegen(ctx) ?? return None;
@@ -55,18 +55,29 @@ impl Codegen for Statement {
         match decl.ty {
           DeclarationType::Function => self.codegen_function(ctx, decl)
           DeclarationType::Class(fields, methods) => {
+            ctx.context.create_struct(decl.name, fields.map((f) => f.type.to_llvm(ctx)));
+            ctx.class_fields.set(decl.name, fields.map((f) => f.name));
             let fun = ctx.module.add_function(decl.name, type::Type::Class(decl.name).to_llvm(ctx).as_fn_type(fields.map((f) => f.type.to_llvm(ctx)), false), Linkage::External);
 
             let outside = ctx.builder.get_insert_block();
             let bb = ctx.context.append_basic_block(fun, "entry");
             ctx.builder.position_at_end(bb);
             ctx.push_scope();
-
+    
             mut i: uint32 = 0;
             for field in fields {
               ctx.declare_variable(field.name, LLVMGetParam(fun, i), field.type.to_llvm(ctx), false);
               i += 1;
             }
+
+            let struct = ctx.context.struct_by_name(decl.name);
+            mut undef = ctx.create_struct(struct);
+            i = 0;
+            for _ in fields {
+              undef = ctx.builder.build_insertvalue(undef, LLVMGetParam(fun, i), i);
+              i += 1;
+            }
+            ctx.builder.build_return(undef);
             ctx.pop_scope();
             ctx.builder.position_at_end(outside);
              
@@ -74,6 +85,7 @@ impl Codegen for Statement {
               if method.ty is DeclarationType::Function
                 self.codegen_function(ctx, method);
             }
+
           }
         }
       }
@@ -85,7 +97,7 @@ impl Codegen for Statement {
       StmtKind::Print(expr) => {
         ctx.load_print_fn();
         let value = expr.codegen(ctx) ?? return None;
-        mut args = Vector<LLVMValueRef>();
+        mut args = Vector<Value>();
         args.push(ctx.builder.build_const_str_ptr((expr.ty.formatter() ?? return None) + "\n", "format"));
         expr.print_args(ctx, value, expr.ty, &args);
 

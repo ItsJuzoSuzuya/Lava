@@ -92,6 +92,8 @@ pub class Sema {
         }
       },
       ExprKind::FunctionCall => self.check_call(expr),
+      ExprKind::FieldAccess => self.check_access(expr),
+
       ExprKind::BinaryExpr(lhs, op, rhs) => {
         self.check_expr(lhs, expected);
         self.check_expr(rhs, lhs.ty);
@@ -194,20 +196,20 @@ pub class Sema {
             return;
           },
           Type::Array(_, length) => {
-            if method.as_string() == "len" {
+            if method == "len" {
               expr.kind = ExprKind::IntLiteral(length);
               expr.ty = Type::Int(32, false);
               return;
             } else {
-              self.unknown_method(rec.ty, method);
+              self.unknown_method(rec.ty, method, expr.span);
               expr.ty = Type::Error;
               return;
             }
           }
-          _ => rec.ty.to_string() + "_" + method.as_string()
+          _ => rec.ty.to_string() + "_" + method
         }
       }
-      None => method.as_string()
+      None => method
     };
 
     match self.functions.get(method_fn) {
@@ -233,6 +235,25 @@ pub class Sema {
         expr.ty = Type::Error;
       }
     };
+  }
+
+  func check_access(mut &self, mut expr: &Expression is FieldAccess) {
+    expr.kind bind ExprKind::FieldAccess(field, struct_ref);
+    self.check_expr(struct_ref);
+    // expr.ty gets set in the match if valid
+    expr.ty = Type::Error;
+
+    match struct_ref.ty {
+      Type::Error => ()
+      Type::Class(cls) => match self.classes.get(cls.to_string()) {
+        Some(c) => match c.fields.find((f) => f.name == field) {
+          Some(f) => expr.ty = f.type
+          None => self.unknown_field(field, cls.to_string(), expr.span)
+        }
+        None => self.unknown_class(cls.to_string(), expr.span)
+      }
+      other => self.unknown_field(field, other.to_string(), struct_ref.span)
+    }
   }
 
   func check_array(mut &self, mut expr: &Expression.kind is Array, expected: Option<Type>) {
@@ -317,12 +338,20 @@ pub class Sema {
     }
   }
 
-  func unknown_method(mut &self, ty: Type, method: &Token) {
-    self.error(SemanticError::UndefinedFunction(ty, method.as_string(), method.span));
+  func unknown_method(mut &self, ty: Type, method: String, span: Span) {
+    self.error(SemanticError::UndefinedFunction(ty, method, span));
   }
 
   func unknown_variable(mut &self, name: String, span: Span) {
     self.error(SemanticError::UnknownVariable(name, span));
+  }
+  
+  func unknown_field(mut &self, field: String, class_ty: String, span: Span) {
+    self.error(SemanticError::UnknownField(field, class_ty, span));
+  }
+
+  func unknown_class(mut &self, class_ty: String, span: Span) {
+    self.error(SemanticError::UnknownClass(class_ty, span));
   }
 
   // Checks `expr`, which has to have the type `expected`, like the value of `let x: uint8 = ...`

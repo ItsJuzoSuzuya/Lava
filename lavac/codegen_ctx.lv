@@ -8,6 +8,7 @@ pub class CodegenContext {
   pub builder: Builder = context.new_builder();
   pub module: Module = context.create_module("mod");
   pub scopes: Vector<HashMap<String, Variable>> = [HashMap()];
+  pub class_fields: HashMap<String, Vector<String>> = HashMap();
 
   pub func push_scope(mut &self) {
     self.scopes.push(HashMap());
@@ -17,21 +18,30 @@ pub class CodegenContext {
     self.scopes.remove(self.scopes.len() -1);
   }
 
-  pub func declare_variable(mut &self, name: String, value: LLVMValueRef, ty: llvm::Type, is_mut: bool) {
+  pub func create_struct(&self, ty: Type) -> Value {
+    return LLVMGetUndef(ty);
+  }
+
+  pub func declare_variable(mut &self, name: String, value: Value, ty: llvm::Type, is_mut: bool) {
     let llvm_type = LLVMTypeOf(value);
     let address = self.builder.build_alloca(llvm_type, name);
     self.builder.build_store(value, address);
     self.scopes[self.scopes.len() - 1].set(name, Variable(address, llvm_type, ty, is_mut));
   }
 
-  pub func load_variable(&self, name: String) -> Option<LLVMValueRef> {
+  pub func load_variable(&self, name: String) -> Option<Value> {
     let variable = self.scopes[self.scopes.len() - 1].get(name) ?? return None;
     return self.builder.build_load(variable.llvm_type, variable.address, name.clone());
   }
 
-  pub func store_variable(&self, var: String, val: LLVMValueRef) {
+  pub func store_variable(&self, var: String, val: Value) {
     if self.scopes[self.scopes.len() - 1].get(var) is Some(v) 
       self.builder.build_store(val, v.address);
+  }
+
+  pub func field_index(&self, field: String, struct: String) -> Option<uint64> {
+    let cls = self.class_fields.get(struct) ?? return None;
+    return cls.position((f) => f == field);
   }
 
   // Registers the X86 backend, before a target can be looked up or code written.
@@ -43,7 +53,7 @@ pub class CodegenContext {
     LLVMInitializeX86AsmPrinter();
   }
 
-  pub func type_of(&self, value: LLVMValueRef) -> Type {
+  pub func type_of(&self, value: Value) -> Type {
     return LLVMTypeOf(value);
   }
 
@@ -60,7 +70,7 @@ pub class CodegenContext {
     return self.printf_function();
   }
 
-  pub func call_fn(&self, name: String, args: &[LLVMValueRef]) -> Option<LLVMValueRef> {
+  pub func call_fn(&self, name: String, args: &[Value]) -> Option<Value> {
     let (fn, ty) = self.module.get_function(name) ?? return None;
     let is_void = LLVMGetTypeKind(LLVMGetReturnType(ty)) == 0;
 
@@ -70,7 +80,7 @@ pub class CodegenContext {
       : return_val_ref;
   }
 
-  pub func add_incoming(&self, phi: LLVMValueRef, values: &[LLVMValueRef], blocks: &[LLVMBasicBlockRef], count: uint32) {
+  pub func add_incoming(&self, phi: Value, values: &[Value], blocks: &[LLVMBasicBlockRef], count: uint32) {
     LLVMAddIncoming(phi, values, blocks, count);
   }
 

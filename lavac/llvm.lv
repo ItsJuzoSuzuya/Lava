@@ -44,7 +44,7 @@ pub class Context {
     return ArrayType::new(ty, len);
   }
 
-  pub func struct_name(&self, name: String) -> Type {
+  pub func struct_by_name(&self, name: String) -> Type {
     return LLVMGetTypeByName2(self.ref, name);
   }
 
@@ -102,17 +102,21 @@ pub extern type LLVMBuilderRef;
 pub extern func LLVMCreateBuilderInContext(context: LLVMContextRef) -> Builder;
 pub extern func LLVMDisposeBuilder(builder: LLVMBuilderRef);
 pub extern func LLVMPositionBuilderAtEnd(builder: Builder, block: BasicBlock);
-pub extern func LLVMGetUndef(ty: LLVMTypeRef) -> LLVMValueRef;
+pub extern func LLVMGetUndef(ty: LLVMTypeRef) -> Value;
 pub extern type Builder: LLVMBuilderRef {
-  pub func build_alloca(&self, llvm_type: LLVMTypeRef, name: String) -> LLVMValueRef {
+  pub func build_alloca(&self, llvm_type: LLVMTypeRef, name: String) -> Value {
     return LLVMBuildAlloca(self, llvm_type, name);
   }
 
-  pub func build_store(&self, value: LLVMValueRef, address: LLVMValueRef) -> LLVMValueRef {
+  pub func build_insertvalue(&self, into: Value, value: Value, field_index: uint32) -> Value {
+    return LLVMBuildInsertValue(self, into, value, field_index, "insert");
+  }
+
+  pub func build_store(&self, value: Value, address: Value) -> Value {
     return LLVMBuildStore(self, value, address);
   }
 
-  pub func build_load(&self, llvm_type: LLVMTypeRef, address: LLVMValueRef, name: String) -> LLVMValueRef {
+  pub func build_load(&self, llvm_type: LLVMTypeRef, address: Value, name: String) -> Value {
     return LLVMBuildLoad2(self, llvm_type, address, name);
   }
 
@@ -129,7 +133,7 @@ pub extern type Builder: LLVMBuilderRef {
     return LLVMGetTypeKind(r_ty);
   }
 
-  pub func build_conditional_branch(&self, condition: LLVMValueRef, then_bb: BasicBlock, else_bb: BasicBlock) {
+  pub func build_conditional_branch(&self, condition: Value, then_bb: BasicBlock, else_bb: BasicBlock) {
     LLVMBuildCondBr(self, condition, then_bb, else_bb);
   }
 
@@ -141,62 +145,62 @@ pub extern type Builder: LLVMBuilderRef {
     LLVMBuildUnreachable(self);
   }
 
-  pub func build_phi(&self, ty: Type) -> LLVMValueRef {
+  pub func build_phi(&self, ty: Type) -> Value {
     return LLVMBuildPhi(self, ty, "val");
   }
 
-  pub func build_return(&self, value: Option<LLVMValueRef>) -> LLVMValueRef {
+  pub func build_return(&self, value: Option<Value>) -> Value {
     return match value {
       Some(val) => LLVMBuildRet(self, val)
       None => LLVMBuildRetVoid(self)
     };
   }
 
-  pub func build_const_str_ptr(&self, string: String, name: String) -> LLVMValueRef {
+  pub func build_const_str_ptr(&self, string: String, name: String) -> Value {
     return LLVMBuildGlobalStringPtr(self, string, name);
   }
 
-  pub func build_add(&self, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
+  pub func build_add(&self, lhs: Value, rhs: Value, name: String) -> Value {
     return LLVMBuildAdd(self, lhs, rhs, name);
   }
 
-  pub func build_sub(&self, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
+  pub func build_sub(&self, lhs: Value, rhs: Value, name: String) -> Value {
     return LLVMBuildSub(self, lhs, rhs, name);
   }
 
-  pub func build_mul(&self, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
+  pub func build_mul(&self, lhs: Value, rhs: Value, name: String) -> Value {
     return LLVMBuildMul(self, lhs, rhs, name);
   }
 
-  pub func build_div(&self, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
+  pub func build_div(&self, lhs: Value, rhs: Value, name: String) -> Value {
     return LLVMBuildSDiv(self, lhs, rhs, name);
   }
 
-  pub func build_udiv(&self, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
+  pub func build_udiv(&self, lhs: Value, rhs: Value, name: String) -> Value {
     return LLVMBuildUDiv(self, lhs, rhs, name);
   }
 
-  pub func build_icmp(&self, predicate: int32, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
+  pub func build_icmp(&self, predicate: int32, lhs: Value, rhs: Value, name: String) -> Value {
     return LLVMBuildICmp(self, predicate, lhs, rhs, name);
   }
 
-  pub func build_mod(&self, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
+  pub func build_mod(&self, lhs: Value, rhs: Value, name: String) -> Value {
     return LLVMBuildSRem(self, lhs, rhs, name);
   }
 
-  pub func build_umod(&self, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef {
+  pub func build_umod(&self, lhs: Value, rhs: Value, name: String) -> Value {
     return LLVMBuildURem(self, lhs, rhs, name);
   }
 
-  pub func build_neg(&self, value: LLVMValueRef, name: String) -> LLVMValueRef {
+  pub func build_neg(&self, value: Value, name: String) -> Value {
     return LLVMBuildNeg(self, value, name);
   }
 
-  pub func build_not(&self, value: LLVMValueRef, name: String) -> LLVMValueRef {
+  pub func build_not(&self, value: Value, name: String) -> Value {
     return LLVMBuildNot(self, value, name);
   }
 
-  pub func build_array(&self, ty: Type, mut values: Vector<LLVMValueRef>) -> LLVMValueRef {
+  pub func build_array(&self, ty: Type, mut values: Vector<Value>) -> Value {
     mut array = LLVMGetUndef(ty);
     mut i: uint32 = 0;
     for val in values.drain() {
@@ -206,13 +210,13 @@ pub extern type Builder: LLVMBuilderRef {
     return array;
   }
 
-  pub func extract_value(&self, value: LLVMValueRef, index: uint32, name: String) -> LLVMValueRef {
-    return LLVMBuildExtractValue(self, value, index, name);
+  pub func extract_value(&self, value: Value, index: uint32) -> Value {
+    return LLVMBuildExtractValue(self, value, index, "ext");
   }
 
   /// Widens the int `value` to the int type `ty`: a signed one keeps its 
   /// sign, an unsigned one gets zeros
-  pub func build_int_extend(&self, value: LLVMValueRef, ty: Type, signed: bool, name: String) -> LLVMValueRef {
+  pub func build_int_extend(&self, value: Value, ty: Type, signed: bool, name: String) -> Value {
     return signed
       ? LLVMBuildSExt(self, value, ty, name)
       : LLVMBuildZExt(self, value, ty, name);
@@ -240,29 +244,30 @@ pub extern type IntType: Type {
     return LLVMIntTypeInContext(context, size);
   }
 
-  pub func const_int(&self, val: uint64, sign_extend: bool) -> LLVMValueRef {
+  pub func const_int(&self, val: uint64, sign_extend: bool) -> Value {
     return LLVMConstInt(self, val, sign_extend ? 1 : 0);
   }
 }
 
 pub extern type LLVMValueRef;
-pub extern type Function: LLVMValueRef {
+pub extern type Value: LLVMValueRef;
+pub extern type Function: Value {
   pub func get_type(&self) -> FunctionType {
     return LLVMGlobalGetValueType(self);
   }
 }
 
 pub class Variable {
-  pub address: LLVMValueRef;
+  pub address: Value;
   pub llvm_type: Type;
   pub ty: Type;
   pub is_mut: bool;
 }
 
 pub extern type LLVMBasicBlockRef;
-pub extern func LLVMAppendBasicBlockInContext(context: LLVMContextRef, function: LLVMValueRef, name: String) -> BasicBlock;
+pub extern func LLVMAppendBasicBlockInContext(context: LLVMContextRef, function: Value, name: String) -> BasicBlock;
 pub extern func LLVMGetBasicBlockParent(BB: LLVMBasicBlockRef) -> Function;
-pub extern func LLVMGetBasicBlockTerminator(BB: LLVMBasicBlockRef) -> Option<LLVMValueRef>;
+pub extern func LLVMGetBasicBlockTerminator(BB: LLVMBasicBlockRef) -> Option<Value>;
 pub extern func LLVMGetInsertBlock(builder: LLVMBuilderRef) -> BasicBlock;
 pub extern type BasicBlock: LLVMBasicBlockRef {
   pub func get_parent(&self) -> Function {
@@ -284,8 +289,8 @@ pub class AddressSpace {
 }
 
 // Linkage
-pub extern func LLVMSetLinkage(global: LLVMValueRef, linkage: int32);
-pub extern func LLVMGetLinkage(global: LLVMValueRef);
+pub extern func LLVMSetLinkage(global: Value, linkage: int32);
+pub extern func LLVMGetLinkage(global: Value);
 pub enum Linkage {
   External,
   Internal,
@@ -466,7 +471,7 @@ pub extern type Target: LLVMTargetRef {
 // 0 if it worked
 pub extern func LLVMWriteBitcodeToFile(module: LLVMModuleRef, path: String) -> int32;
 // Prints what's wrong to stderr with `action` 1, gives 1 if something is
-pub extern func LLVMVerifyFunction(function: LLVMValueRef, action: int32) -> int32;
+pub extern func LLVMVerifyFunction(function: Value, action: int32) -> int32;
 
 // Context Types
 pub extern func LLVMVoidTypeInContext(context: LLVMContextRef) -> VoidType;
@@ -485,75 +490,75 @@ pub extern func LLVMStructTypeInContext(context: LLVMContextRef, elements: &[Typ
 pub extern func LLVMStructCreateNamed(context: LLVMContextRef, name: String) -> StructType;
 pub extern func LLVMStructSetBody(ty: StructType, elements: &[Type], count: uint32, packed: int32);
 pub extern func LLVMGetTypeByName2(context: LLVMContextRef, name: String) -> StructType;
-pub extern func LLVMTypeOf(value: LLVMValueRef) -> Type;
+pub extern func LLVMTypeOf(value: Value) -> Type;
 pub extern func LLVMGetReturnType(fn_type: FunctionType) -> Type;
 pub extern func LLVMGetTypeKind(ty: Type) -> int32;   // 0 is LLVMVoidTypeKind
 
 // Constants and globals
-pub extern func LLVMConstInt(ty: IntType, value: uint64, sign_extend: int32) -> LLVMValueRef;
-pub extern func LLVMConstReal(ty: Type, value: float64) -> LLVMValueRef;
-pub extern func LLVMConstNull(ty: Type) -> LLVMValueRef;
-pub extern func LLVMAddGlobal(module: LLVMModuleRef, ty: Type, name: String) -> LLVMValueRef;
-pub extern func LLVMSetInitializer(global: LLVMValueRef, value: LLVMValueRef);
-pub extern func LLVMGlobalGetValueType(global: LLVMValueRef) -> FunctionType;
+pub extern func LLVMConstInt(ty: IntType, value: uint64, sign_extend: int32) -> Value;
+pub extern func LLVMConstReal(ty: Type, value: float64) -> Value;
+pub extern func LLVMConstNull(ty: Type) -> Value;
+pub extern func LLVMAddGlobal(module: LLVMModuleRef, ty: Type, name: String) -> Value;
+pub extern func LLVMSetInitializer(global: Value, value: Value);
+pub extern func LLVMGlobalGetValueType(global: Value) -> FunctionType;
 
 // Functions 
 pub extern func LLVMAddFunction(module: LLVMModuleRef, name: String, ty: FunctionType) -> Function;
-pub extern func LLVMGetParam(function: LLVMValueRef, index: uint32) -> LLVMValueRef;
+pub extern func LLVMGetParam(function: Value, index: uint32) -> Value;
 pub extern func LLVMGetNamedFunction(module: Module, name: String) -> Option<Function>;
 
 // Builder
-pub extern func LLVMBuildRet(builder: LLVMBuilderRef, value: LLVMValueRef) -> LLVMValueRef;
-pub extern func LLVMBuildRetVoid(builder: LLVMBuilderRef) -> LLVMValueRef;
-pub extern func LLVMBuildBr(builder: LLVMBuilderRef, block: LLVMBasicBlockRef) -> LLVMValueRef;
-pub extern func LLVMBuildCondBr(builder: LLVMBuilderRef, condition: LLVMValueRef, then_block: LLVMBasicBlockRef, else_block: LLVMBasicBlockRef) -> LLVMValueRef;
-pub extern func LLVMBuildUnreachable(builder: LLVMBuilderRef) -> LLVMValueRef;
+pub extern func LLVMBuildRet(builder: LLVMBuilderRef, value: Value) -> Value;
+pub extern func LLVMBuildRetVoid(builder: LLVMBuilderRef) -> Value;
+pub extern func LLVMBuildBr(builder: LLVMBuilderRef, block: LLVMBasicBlockRef) -> Value;
+pub extern func LLVMBuildCondBr(builder: LLVMBuilderRef, condition: Value, then_block: LLVMBasicBlockRef, else_block: LLVMBasicBlockRef) -> Value;
+pub extern func LLVMBuildUnreachable(builder: LLVMBuilderRef) -> Value;
 
-pub extern func LLVMBuildAdd(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildSub(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildMul(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildSDiv(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildUDiv(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildSRem(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildURem(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildFAdd(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildFSub(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildFMul(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildFDiv(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildAnd(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildOr(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildXor(builder: LLVMBuilderRef, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildNeg(builder: LLVMBuilderRef, value: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildNot(builder: LLVMBuilderRef, value: LLVMValueRef, name: String) -> LLVMValueRef;
+pub extern func LLVMBuildAdd(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildSub(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildMul(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildSDiv(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildUDiv(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildSRem(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildURem(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildFAdd(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildFSub(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildFMul(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildFDiv(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildAnd(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildOr(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildXor(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
+pub extern func LLVMBuildNeg(builder: LLVMBuilderRef, value: Value, name: String) -> Value;
+pub extern func LLVMBuildNot(builder: LLVMBuilderRef, value: Value, name: String) -> Value;
 
 // `predicate` like `LLVMIntPredicate::LLVMIntSLT.to_int()`
-pub extern func LLVMBuildICmp(builder: LLVMBuilderRef, predicate: int32, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
+pub extern func LLVMBuildICmp(builder: LLVMBuilderRef, predicate: int32, lhs: Value, rhs: Value, name: String) -> Value;
 // `predicate` like `LLVMRealPredicate::LLVMRealOLT.to_int()`
-pub extern func LLVMBuildFCmp(builder: LLVMBuilderRef, predicate: int32, lhs: LLVMValueRef, rhs: LLVMValueRef, name: String) -> LLVMValueRef;
+pub extern func LLVMBuildFCmp(builder: LLVMBuilderRef, predicate: int32, lhs: Value, rhs: Value, name: String) -> Value;
 
-pub extern func LLVMBuildAlloca(builder: LLVMBuilderRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildLoad2(builder: LLVMBuilderRef, ty: LLVMTypeRef, address: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildStore(builder: LLVMBuilderRef, value: LLVMValueRef, address: LLVMValueRef) -> LLVMValueRef;
-pub extern func LLVMBuildGEP2(builder: LLVMBuilderRef, ty: LLVMTypeRef, address: LLVMValueRef, indices: &[LLVMValueRef], count: uint32, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildStructGEP2(builder: LLVMBuilderRef, ty: LLVMTypeRef, address: LLVMValueRef, index: uint32, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildExtractValue(builder: LLVMBuilderRef, aggregate: LLVMValueRef, index: uint32, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildInsertValue(builder: LLVMBuilderRef, aggregate: LLVMValueRef, value: LLVMValueRef, index: uint32, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildGlobalStringPtr(builder: LLVMBuilderRef, text: String, name: String) -> LLVMValueRef;
+pub extern func LLVMBuildAlloca(builder: LLVMBuilderRef, ty: LLVMTypeRef, name: String) -> Value;
+pub extern func LLVMBuildLoad2(builder: LLVMBuilderRef, ty: LLVMTypeRef, address: Value, name: String) -> Value;
+pub extern func LLVMBuildStore(builder: LLVMBuilderRef, value: Value, address: Value) -> Value;
+pub extern func LLVMBuildGEP2(builder: LLVMBuilderRef, ty: LLVMTypeRef, address: Value, indices: &[Value], count: uint32, name: String) -> Value;
+pub extern func LLVMBuildStructGEP2(builder: LLVMBuilderRef, ty: LLVMTypeRef, address: Value, index: uint32, name: String) -> Value;
+pub extern func LLVMBuildExtractValue(builder: LLVMBuilderRef, aggregate: Value, index: uint32, name: String) -> Value;
+pub extern func LLVMBuildInsertValue(builder: LLVMBuilderRef, aggregate: Value, value: Value, index: uint32, name: String) -> Value;
+pub extern func LLVMBuildGlobalStringPtr(builder: LLVMBuilderRef, text: String, name: String) -> Value;
 
-pub extern func LLVMBuildCall2(builder: LLVMBuilderRef, ty: LLVMTypeRef, function: LLVMValueRef, args: &[LLVMValueRef], count: uint32, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildSelect(builder: LLVMBuilderRef, condition: LLVMValueRef, then_value: LLVMValueRef, else_value: LLVMValueRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildPhi(builder: LLVMBuilderRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
-pub extern func LLVMAddIncoming(phi: LLVMValueRef, values: &[LLVMValueRef], blocks: &[LLVMBasicBlockRef], count: uint32);
+pub extern func LLVMBuildCall2(builder: LLVMBuilderRef, ty: LLVMTypeRef, function: Value, args: &[Value], count: uint32, name: String) -> Value;
+pub extern func LLVMBuildSelect(builder: LLVMBuilderRef, condition: Value, then_value: Value, else_value: Value, name: String) -> Value;
+pub extern func LLVMBuildPhi(builder: LLVMBuilderRef, ty: LLVMTypeRef, name: String) -> Value;
+pub extern func LLVMAddIncoming(phi: Value, values: &[Value], blocks: &[LLVMBasicBlockRef], count: uint32);
 
-pub extern func LLVMBuildTrunc(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildZExt(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildSExt(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildFPTrunc(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildFPExt(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildSIToFP(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildUIToFP(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildFPToSI(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
-pub extern func LLVMBuildFPToUI(builder: LLVMBuilderRef, value: LLVMValueRef, ty: LLVMTypeRef, name: String) -> LLVMValueRef;
+pub extern func LLVMBuildTrunc(builder: LLVMBuilderRef, value: Value, ty: LLVMTypeRef, name: String) -> Value;
+pub extern func LLVMBuildZExt(builder: LLVMBuilderRef, value: Value, ty: LLVMTypeRef, name: String) -> Value;
+pub extern func LLVMBuildSExt(builder: LLVMBuilderRef, value: Value, ty: LLVMTypeRef, name: String) -> Value;
+pub extern func LLVMBuildFPTrunc(builder: LLVMBuilderRef, value: Value, ty: LLVMTypeRef, name: String) -> Value;
+pub extern func LLVMBuildFPExt(builder: LLVMBuilderRef, value: Value, ty: LLVMTypeRef, name: String) -> Value;
+pub extern func LLVMBuildSIToFP(builder: LLVMBuilderRef, value: Value, ty: LLVMTypeRef, name: String) -> Value;
+pub extern func LLVMBuildUIToFP(builder: LLVMBuilderRef, value: Value, ty: LLVMTypeRef, name: String) -> Value;
+pub extern func LLVMBuildFPToSI(builder: LLVMBuilderRef, value: Value, ty: LLVMTypeRef, name: String) -> Value;
+pub extern func LLVMBuildFPToUI(builder: LLVMBuilderRef, value: Value, ty: LLVMTypeRef, name: String) -> Value;
 
 // LLVMIntPredicate, how `LLVMBuildICmp` compares.
 pub enum CompareOp {

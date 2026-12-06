@@ -207,16 +207,17 @@ pub class Parser {
     mut expr = self.parse_primary();
     while self.peek().kind == TokenKind::Dot {
       self.consume(); // '.'
-      let method = self.next_token();
-      if !(method.kind is TokenKind::Identifier) {
-        self.error(ParseError::ExpectedIdentifier(method));
-        return Expression(ExprKind::Error, method.span, Type::Error);
+      let ident = self.parse_identifier();
+      let span = expr.span.to(ident.span);
+      match self.peek().kind {
+        TokenKind::LParen => {
+          let args = self.parse_args();
+          expr = Expression(ExprKind::FunctionCall(ident.kind.to_string(), unique(expr), args), span, Type::Void);
+        }
+        _ => {
+          expr = Expression(ExprKind::FieldAccess(ident.kind.to_string(), unique(expr)), span, Type::Void);
+        }
       }
-
-      let span = expr.span.to(method.span);
-      self.expect(TokenKind::LParen);
-      let args = self.parse_args();
-      expr = Expression(ExprKind::FunctionCall(method, unique(expr), args), span, Type::Void);
     }
     return expr;
   }
@@ -276,7 +277,7 @@ pub class Parser {
 
     self.consume(); // '('
     let args = self.parse_args();
-    return Expression(ExprKind::FunctionCall(name, None, args), name.span, Type::Void);
+    return Expression(ExprKind::FunctionCall(name.as_string(), None, args), name.span, Type::Void);
   }
 
   func parse_identifier(mut &self) -> Expression {
@@ -424,14 +425,17 @@ pub class Parser {
     }
   }
 
-  func expect(mut &self, expected_token: TokenKind) {
+  func expect(mut &self, expected_token: TokenKind) -> bool {
     let got = self.peek();
 
-    if got.kind != expected_token 
-      return self.error(ParseError::UnexpectedToken(got, expected_token));
+    if got.kind != expected_token {
+      self.error(ParseError::UnexpectedToken(got, expected_token));
+      return false; 
+    }
 
     self.next_token();
     self.recovering = false;
+    return true;
   }
 
   func error(mut &self, err: ParseError){

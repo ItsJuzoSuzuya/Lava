@@ -184,6 +184,16 @@ pub enum SemanticError {
     name: String,
     span: Span
   },
+  UnknownField => {
+    field: String,
+    class_ty: String,
+    span: Span
+  },
+  UnknownClass => {
+    class_ty: String,
+    span: Span
+  },
+
   WrongArgCount => {
     function: String,
     expected: uint64,
@@ -213,6 +223,8 @@ pub enum SemanticError {
             None => ""})
 
       SemanticError::UnknownVariable(name, _) => "'" + name + "' is an undefined variable"
+      SemanticError::UnknownField(field, class_ty, _) => "'" + field+ "' doesn't exist as a field in '" + class_ty + "'"
+      SemanticError::UnknownClass(class_ty, _) => "'" + class_ty + "' is an undefined class"
       SemanticError::WrongArgCount(function, expected, got, _) => "'" + function + "' takes " + expected.to_string() + " arguments, but got " + got.to_string()
     }
   } 
@@ -235,6 +247,8 @@ pub enum SemanticError {
       SemanticError::TypeMismatch(_,_,_,span) => span
       SemanticError::UndefinedFunction(_, _, span) => span 
       SemanticError::UnknownVariable(_, span) => span
+      SemanticError::UnknownField(_, _, span) => span 
+      SemanticError::UnknownClass(_, span) => span 
       SemanticError::WrongArgCount(_, _, _, span) => span
     }
   }

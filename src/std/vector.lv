@@ -58,11 +58,14 @@ pub class Vector<T> {
     Some(self.data.get(index))
   }
 
-  pub func find(&self, element: T) -> Option<&T> {
+  // The first element `matches` gives `true` for:
+  // `fields.find((f) => f.name == "x")`.
+  pub func find(&self, matches: func(&T) -> bool) -> Option<&T> {
     for item in self {
-      if item == element  
-        return item;
+      if matches(item)
+        return Some(item);
     }
+    return None;
   }
 
   // The last element, stops the program if there's none.
@@ -144,6 +147,18 @@ pub class Vector<T> {
       }
     }
     return result;
+  }
+
+  // The index of the first element `matches` gives `true` for:
+  // `fields.position((f) => f.name == "x")`.
+  pub func position(&self, matches: func(&T) -> bool) -> Option<uint64> {
+    mut i: uint64 = 0;
+    while i < self.length {
+      if matches(self.get(i))
+        return Some(i);
+      i += 1;
+    }
+    return None;
   }
 
   func check_index(&self, index: uint64) {

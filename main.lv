@@ -1,14 +1,9 @@
-func hello() {
-  print(2);
-}
-
-hello();
-
 class Pip {
   x: int32;
 }
 
 let y = Pip(2);
+print(y.x);
 
 return 1;
 

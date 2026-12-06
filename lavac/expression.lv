@@ -18,10 +18,10 @@ pub class Expression {
   pub span: Span;
   pub ty: type::Type;
 
-  pub func codegen_value(&self, mut ctx: &CodegenContext) -> Option<LLVMValueRef> {
+  pub func codegen_value(&self, mut ctx: &CodegenContext) -> Option<Value> {
     match self.kind {
       ExprKind::Array(values) => {
-        mut llvm_values = Vector<LLVMValueRef>();
+        mut llvm_values = Vector<Value>();
         for val in values {
           llvm_values.push(val.codegen(ctx) ?? return None);
         }
@@ -101,13 +101,17 @@ pub class Expression {
       ExprKind::Identifier(name) => {
         return ctx.load_variable(name) ?? return None;
       },
-
       ExprKind::FunctionCall(method, _, args) => {
-        mut values = Vector<LLVMValueRef>();
+        mut values = Vector<Value>();
         for arg in args {
           values.push(arg.codegen_value(ctx) ?? return None);
         }
-        return ctx.call_fn(method.as_string(), &values);
+        return ctx.call_fn(method, &values);
+      }
+      ExprKind::FieldAccess(field, struct_ref) => {
+        let value = struct_ref.codegen_value(ctx) ?? return None;
+        let index = ctx.field_index(field, struct_ref.ty.to_string()) ?? return None;
+        return ctx.builder.extract_value(value, index as uint32);
       }
 
       ExprKind::Error => return None,
@@ -115,7 +119,7 @@ pub class Expression {
     return None;
   }
 
-  pub func print_args(&self, ctx: &CodegenContext, value: LLVMValueRef, ty: &type::Type, mut args: &Vector<LLVMValueRef>) {
+  pub func print_args(&self, ctx: &CodegenContext, value: Value, ty: &type::Type, mut args: &Vector<Value>) {
     match ty {
       Type::Array(elem, length) => {
         mut i: uint32 = 0;
@@ -174,7 +178,7 @@ pub class Expression {
 }
 
 impl Codegen for Expression {
-  pub func codegen(&self, ctx: &CodegenContext) -> Option<LLVMValueRef> {
+  pub func codegen(&self, ctx: &CodegenContext) -> Option<Value> {
     return self.codegen_value(ctx);
   }
 }
@@ -202,10 +206,14 @@ pub enum ExprKind {
 
   Identifier => String,
   FunctionCall => {
-    method: Token,
+    method: String,
     receiver: Option<Unique<Expression>>,
     args: Vector<Expression>
   },
+  FieldAccess => {
+    field: String,
+    struct_ref: Unique<Expression>
+  }
 
   Error,
 }
@@ -233,8 +241,9 @@ impl Print for ExprKind {
 
       ExprKind::Identifier(id) => id
       ExprKind::FunctionCall(function, receiver, _) => receiver is Some(rec) 
-        ? rec.kind.to_string() + "." + function.kind.to_string() 
-        : function.kind.to_string()
+        ? rec.kind.to_string() + "." + function 
+        : function
+      ExprKind::FieldAccess(field, struct_ref) => struct_ref.kind.to_string() + "." + field
 
       ExprKind::Error => "ERROR"
     }
@@ -247,7 +256,7 @@ pub class Block {
   /// if there's none, like for `{ return x; }`.
   pub value: Option<Expression>;
 
-  pub func codegen_body(&self, ctx: &CodegenContext) -> Option<LLVMValueRef> {
+  pub func codegen_body(&self, ctx: &CodegenContext) -> Option<Value> {
     for stmt in self.stmts {
       if ctx.builder.get_insert_block().has_terminator()
         break;
@@ -276,7 +285,7 @@ pub class Block {
 }
 
 pub class Branch {
-  pub value: Option<LLVMValueRef>;
+  pub value: Option<Value>;
   pub end: BasicBlock;
   pub terminated: bool;
 }
