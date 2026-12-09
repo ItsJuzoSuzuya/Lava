@@ -13,7 +13,7 @@ use crate::runtime;
 use crate::sema::{CALL_VALUE, CLONE, GET, SLICE_LEN, compares_contents, without_refs};
 use crate::span::Span;
 use crate::statement::{Stmt, bind_is_patterns, codegen_if, codegen_is, codegen_match};
-use crate::sym::OwnedSlot;
+use crate::sym::{OwnedSlot, Symbol};
 use crate::token::Token;
 use crate::traits::codegen::Codegen;
 use crate::r#type::Type;
@@ -389,6 +389,11 @@ pub enum ExprKind {
         /// there. It gets copies of them when it's made, a `&T` gives a copy
         /// of the `T`. Filled in by sema.
         captures: Vec<(String, Type)>,
+        /// Whether it uses its captures in place instead of copies, so it can
+        /// change them and use `self`. Only for a lambda written right in a
+        /// call for a parameter the function only calls, which can't outlive
+        /// the call, see [`Param::only_called`](crate::param::Param::only_called).
+        by_ref: bool,
     },
 }
 
@@ -723,8 +728,8 @@ impl Expr {
                 };
                 if let Some(owned) = &owned {
                     ctx.emit_drop(owned);
-                } else if matches!(lhs.kind, ExprKind::FieldAccess { .. } | ExprKind::Index { .. }) && ctx.owns_memory(&lhs.ty) {
-                    // So does an owning field, its object keeps owning only the new value
+                } else if matches!(lhs.kind, ExprKind::FieldAccess { .. } | ExprKind::Index { .. } | ExprKind::Deref(_)) && ctx.owns_memory(&lhs.ty) {
+                    // So does an owning field or the value behind a `mut &`, its owner keeps owning only the new value
                     ctx.drop_in_place(ptr, &lhs.ty);
                 }
                 ctx.builder.build_store(ptr, llvm_val).unwrap();
@@ -924,7 +929,8 @@ impl Expr {
             ExprKind::StructInit { .. } => {
                 unreachable!("StructInit must be lowered to FunctionCall by sema before codegen")
             }
-            ExprKind::Lambda { params, body, captures } => Some(Box::new(codegen_lambda(ctx, &self.ty, params, &body.stmts, captures, span))),
+            ExprKind::Lambda { params, body, captures, by_ref: false } => Some(Box::new(codegen_lambda(ctx, &self.ty, params, &body.stmts, captures, span))),
+            ExprKind::Lambda { params, body, captures, by_ref: true } => Some(Box::new(codegen_ref_lambda(ctx, &self.ty, params, &body.stmts, captures))),
         }
     }
 }
@@ -986,7 +992,6 @@ fn codegen_value_call<'ctx>(ctx: &mut CodegenContext<'ctx>, callee: &Expr, args:
 /// Its captures are copied right here, from the variables of the same names.
 /// The lambda reads them in place, like other variables.
 fn codegen_lambda<'ctx>(ctx: &mut CodegenContext<'ctx>, ty: &Type, params: &[LambdaParam], body: &[Stmt], captures: &[(String, Type)], span: &Span) -> BasicValueEnum<'ctx> {
-    let Type::Function { params: param_types, ret } = ty else { unreachable!("a lambda has a function type") };
     let ptr_ty = ctx.context.ptr_type(AddressSpace::default());
     let captured: Vec<Type> = captures.iter().map(|(_, ty)| without_refs(ty).clone()).collect();
     let captures_ty = Type::Tuple(captured.clone());
@@ -1005,6 +1010,69 @@ fn codegen_lambda<'ctx>(ctx: &mut CodegenContext<'ctx>, ty: &Type, params: &[Lam
         ctx.new_captures(tuple.into(), &captures_ty)
     };
 
+    build_lambda(ctx, ty, params, body, captures_ptr, !captures.is_empty(), |ctx, place| {
+        let tuple_ty = captures_ty.to_llvm(ctx).into_struct_type();
+        for (i, ((name, _), ty)) in captures.iter().zip(&captured).enumerate() {
+            let slot = ctx.builder.build_struct_gep(tuple_ty, place, i as u32, name).unwrap();
+            ctx.push_var(name.clone(), ty.to_llvm(ctx), slot, ty.class_name());
+        }
+    })
+}
+
+/// Generates the code of a lambda using its captures in place, see
+/// [`ExprKind::Lambda`]'s `by_ref`, and gives the function value made of it.
+///
+/// It gets the addresses of the variables, and of the flags of the ones owning
+/// memory, and uses them like the code around it does. It never frees them,
+/// a new value it gives one frees the old one like any assignment.
+fn codegen_ref_lambda<'ctx>(ctx: &mut CodegenContext<'ctx>, ty: &Type, params: &[LambdaParam], body: &[Stmt], captures: &[(String, Type)]) -> BasicValueEnum<'ctx> {
+    let symbols: Vec<(String, Symbol<'ctx>)> = captures.iter()
+        .map(|(name, _)| (name.clone(), ctx.scope.get(name).cloned().expect("sema checked the captured variable exists")))
+        .collect();
+    let mut addresses = Vec::new();
+    for (_, symbol) in &symbols {
+        addresses.push(symbol.ptr);
+        if let Some(owned) = &symbol.owned {
+            addresses.push(owned.alive);
+        }
+    }
+    // Only addresses, there's nothing to free
+    let addresses_ty = Type::Tuple(vec![Type::Ref(Box::new(Type::Bool)); addresses.len()]);
+    let captures_ptr = if addresses.is_empty() {
+        ctx.context.ptr_type(AddressSpace::default()).const_null()
+    } else {
+        let tuple_ty = addresses_ty.to_llvm(ctx).into_struct_type();
+        let mut tuple = tuple_ty.get_undef();
+        for (i, address) in addresses.iter().enumerate() {
+            tuple = ctx.builder.build_insert_value(tuple, *address, i as u32, "address").unwrap().into_struct_value();
+        }
+        ctx.new_captures(tuple.into(), &addresses_ty)
+    };
+
+    build_lambda(ctx, ty, params, body, captures_ptr, !addresses.is_empty(), |ctx, place| {
+        let tuple_ty = addresses_ty.to_llvm(ctx).into_struct_type();
+        let ptr_ty = ctx.context.ptr_type(AddressSpace::default());
+        let mut next = 0;
+        let mut load_address = |ctx: &mut CodegenContext<'ctx>, name: &str| {
+            let slot = ctx.builder.build_struct_gep(tuple_ty, place, next, name).unwrap();
+            next += 1;
+            ctx.builder.build_load(ptr_ty, slot, name).unwrap().into_pointer_value()
+        };
+        for (name, symbol) in symbols {
+            let ptr = load_address(ctx, &name);
+            let owned = symbol.owned.map(|owned| OwnedSlot { slot: ptr, alive: load_address(ctx, &format!("{}_alive", name)), ty: owned.ty });
+            ctx.scope.insert(name, Symbol { ty: symbol.ty, ptr, class_name: symbol.class_name, owned });
+        }
+    })
+}
+
+/// Generates the function of a lambda with the type `ty`, the parameters
+/// `params` and the checked `body`, and gives the function value of it with
+/// `captures_ptr`. If `has_captures`, `bind_captures` makes the variables of
+/// the captures, given where they are.
+fn build_lambda<'ctx>(ctx: &mut CodegenContext<'ctx>, ty: &Type, params: &[LambdaParam], body: &[Stmt], captures_ptr: PointerValue<'ctx>,
+                      has_captures: bool, bind_captures: impl FnOnce(&mut CodegenContext<'ctx>, PointerValue<'ctx>)) -> BasicValueEnum<'ctx> {
+    let Type::Function { params: param_types, ret } = ty else { unreachable!("a lambda has a function type") };
     let function = ctx.module.add_function("lava.lambda", ctx.function_code_type(ty), Some(Linkage::Private));
     let prev_block = ctx.builder.get_insert_block().expect("a lambda is made inside a function");
     // Like a function, it has its own variables, values to free and loops
@@ -1016,13 +1084,9 @@ fn codegen_lambda<'ctx>(ctx: &mut CodegenContext<'ctx>, ty: &Type, params: &[Lam
     let prev_keep = std::mem::replace(&mut ctx.keep_is_bindings, false);
     ctx.builder.position_at_end(ctx.context.append_basic_block(function, "entry"));
 
-    if !captures.is_empty() {
-        let tuple_ty = captures_ty.to_llvm(ctx).into_struct_type();
+    if has_captures {
         let place = function.get_nth_param(0).unwrap().into_pointer_value();
-        for (i, ((name, _), ty)) in captures.iter().zip(&captured).enumerate() {
-            let slot = ctx.builder.build_struct_gep(tuple_ty, place, i as u32, name).unwrap();
-            ctx.push_var(name.clone(), ty.to_llvm(ctx), slot, ty.class_name());
-        }
+        bind_captures(ctx, place);
     }
     for (i, (param, ty)) in params.iter().zip(param_types).enumerate() {
         let llvm_ty = ty.to_llvm(ctx);
@@ -1100,6 +1164,8 @@ impl Codegen for Expr {
                 Some(field_address(ctx, object, field, span).0)
             }
             ExprKind::Index { object, index } => Some(element_address(ctx, object, index, span)),
+            // `p = value` through a `mut p: &T`, the reference is the place
+            ExprKind::Deref(inner) => Some(inner.codegen_value(ctx).unwrap().into_pointer_value()),
             _ => None,
         }
     }

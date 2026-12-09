@@ -138,6 +138,13 @@ pub class Vector<T> {
     return result;
   }
 
+  // Calls `f` with every element, in order: `names.for_each((n) => print(n))`.
+  pub func for_each(&self, f: func(&T)) {
+    for item in self {
+      f(item);
+    }
+  }
+
   // A new Vector with copies of the elements `keep` gives `true` for.
   pub func filter(&self, keep: func(&T) -> bool) -> Vector<T> {
     mut result = Vector<T>();

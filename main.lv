@@ -1,9 +1,14 @@
-class Pip {
-  x: int32;
+
+class String {
+  len: int32;
+
+  func len(self) -> Bogus {
+    return self.len;
+  }
 }
 
-let y = Pip(2);
-print(y.x);
+let str = String(20);
+print(str.len());
 
 return 1;
 

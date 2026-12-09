@@ -101,8 +101,11 @@ pub class Expression {
       ExprKind::Identifier(name) => {
         return ctx.load_variable(name) ?? return None;
       },
-      ExprKind::FunctionCall(method, _, args) => {
+      ExprKind::FunctionCall(method, receiver, args) => {
         mut values = Vector<Value>();
+        if receiver is Some(rec) 
+          values.push(rec.codegen_value(ctx) ?? return None);
+
         for arg in args {
           values.push(arg.codegen_value(ctx) ?? return None);
         }

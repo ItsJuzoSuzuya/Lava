@@ -246,6 +246,36 @@ if 1 {
 --- error
 type 'int32' does not match 'bool' in if condition
 
+=== borrowed value as condition is a type error, not a move
+import std::option::{Option};
+class Box { pub data: Buffer<int32> = Buffer<int32>(4); Constructor(); }
+enum Kind {
+  Call => Option<Box>,
+  Name,
+}
+func f(k: &Kind) -> int32 {
+  match k {
+    Kind::Call(receiver) => receiver ? 1 : 0,
+    Kind::Name => 2,
+  }
+}
+--- error
+does not match 'bool' in if condition
+
+=== reference to a bool as condition
+func check(b: &bool) -> int32 {
+  if b { return 1; }
+  return 0;
+}
+func pick(b: &bool) -> int32 { b ? 2 : 3 }
+let yes = true;
+let no = false;
+print(check(&yes));
+print(pick(&no));
+--- output
+1
+3
+
 === if with a struct name in the condition
 class Box {
   pub v: int32 = v;

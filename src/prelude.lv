@@ -111,6 +111,14 @@ pub class String {
     let clone = self;
     return clone;
   }
+
+  /// Checks if the String begins with an upper case
+  pub func is_upper(&self) -> bool {
+    if self.len() == 0 return false;
+
+    let c = self.bytes[0] as int32;
+    return c >= 65 && c <= 90;
+  }
 }
 
 // --- Stopping ---

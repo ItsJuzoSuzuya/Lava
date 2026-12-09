@@ -15,7 +15,7 @@ pub enum DeclarationType {
   Function => {
     args: Vector<FuncArg>,
     block: Block,
-    return_ty: Option<Type>,
+    return_ty: Option<TypeName>,
   }
   Class => {
     fields: Vector<Field>,
@@ -25,12 +25,12 @@ pub enum DeclarationType {
 
 pub class FuncArg {
   pub name: String;
-  pub type: Type;
+  pub type: TypeName;
 }
 
 pub class Field {
   pub name: String;
-  pub type: Type;
+  pub type: TypeName;
   pub default: Option<Expression>;
 }
 

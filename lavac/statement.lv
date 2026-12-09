@@ -17,10 +17,10 @@ pub class Statement {
     decl.ty bind DeclarationType::Function(args, body, return_ty);
   
     let ty = match return_ty {
-      Some(ty) => ty.to_llvm(ctx)
+      Some(ty) => ty.type.to_llvm(ctx)
       None => ctx.context.void_type()
     };
-    let fn_ty = ty.as_fn_type(args.map((arg) => arg.type.to_llvm(ctx)), false);
+    let fn_ty = ty.as_fn_type(args.map((arg) => arg.type.type.to_llvm(ctx)), false);
     let fun = ctx.module.add_function(decl.name, fn_ty, Linkage::External);
 
     let outside = ctx.builder.get_insert_block();
@@ -30,7 +30,7 @@ pub class Statement {
 
     mut i: uint32 = 0;
     for arg in args {
-      ctx.declare_variable(arg.name, LLVMGetParam(fun, i), arg.type.to_llvm(ctx), false);
+      ctx.declare_variable(arg.name, LLVMGetParam(fun, i), arg.type.type.to_llvm(ctx), false);
       i += 1;
     }
 
@@ -55,9 +55,9 @@ impl Codegen for Statement {
         match decl.ty {
           DeclarationType::Function => self.codegen_function(ctx, decl)
           DeclarationType::Class(fields, methods) => {
-            ctx.context.create_struct(decl.name, fields.map((f) => f.type.to_llvm(ctx)));
+            ctx.context.create_struct(decl.name, fields.map((f) => f.type.type.to_llvm(ctx)));
             ctx.class_fields.set(decl.name, fields.map((f) => f.name));
-            let fun = ctx.module.add_function(decl.name, type::Type::Class(decl.name).to_llvm(ctx).as_fn_type(fields.map((f) => f.type.to_llvm(ctx)), false), Linkage::External);
+            let fun = ctx.module.add_function(decl.name, type::Type::Class(decl.name).to_llvm(ctx).as_fn_type(fields.map((f) => f.type.type.to_llvm(ctx)), false), Linkage::External);
 
             let outside = ctx.builder.get_insert_block();
             let bb = ctx.context.append_basic_block(fun, "entry");
@@ -66,7 +66,7 @@ impl Codegen for Statement {
     
             mut i: uint32 = 0;
             for field in fields {
-              ctx.declare_variable(field.name, LLVMGetParam(fun, i), field.type.to_llvm(ctx), false);
+              ctx.declare_variable(field.name, LLVMGetParam(fun, i), field.type.type.to_llvm(ctx), false);
               i += 1;
             }
 
@@ -122,7 +122,7 @@ pub enum StmtKind {
 
   Instantiation => { 
     name: String,
-    ty: Option<type::Type>,
+    ty: Option<type::TypeName>,
     value: Expression,
     is_mut: bool
   }

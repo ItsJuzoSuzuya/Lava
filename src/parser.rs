@@ -1,6 +1,6 @@
 use std::{collections::HashMap, mem::discriminant};
 
-use crate::{declaration::{Declaration, DeclarationKind, Extern, ExternItem, TypeParam, Visibility}, diagnostic, expression::{Block, Expr, ExprKind, LambdaParam, ListRest, MatchArm, Pattern, prelude_variant_enum}, field::Field, lexer::{LexError, LexErrorKind, Lexer}, param::{Param, Refine}, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
+use crate::{declaration::{Declaration, DeclarationKind, Extern, ExternItem, TypeParam, Visibility}, diagnostic, expression::{Block, Expr, ExprKind, LambdaParam, ListRest, MatchArm, Pattern, prelude_variant_enum}, field::Field, lexer::{LexError, LexErrorKind, Lexer}, param::{Param, Refine, only_calls}, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
 
 /// Errors that can occur while parsing a source file.
 enum ParseError {
@@ -725,7 +725,7 @@ impl Parser {
             Block::of_value(self.next_expression())
         };
         self.allow_brace_init = prev_brace;
-        Expr::new(ExprKind::Lambda { params, body, captures: Vec::new() }, span)
+        Expr::new(ExprKind::Lambda { params, body, captures: Vec::new(), by_ref: false }, span)
     }
 
     fn field_pattern_ahead(&mut self) -> bool {
@@ -937,12 +937,15 @@ impl Parser {
         let outer_type_params = self.enter_type_params(&type_params);
 
         self.impl_params = Some(Vec::new());
-        let params = self.parse_params(parent.as_deref());
+        let mut params = self.parse_params(parent.as_deref());
         type_params.extend(self.impl_params.take().unwrap_or_default());
 
         let return_type = self.parse_return_type();
         let body = self.parse_function_body(&return_type);
         self.type_params = outer_type_params;
+        for param in params.iter_mut().filter(|p| matches!(p.ty, Type::Function { .. })) {
+            param.only_called = only_calls(&body, &param.name);
+        }
 
         DeclarationKind::Function {
             name: name.to_string(),
@@ -1503,7 +1506,7 @@ impl Parser {
         // Every field without a default is a parameter of the same name, and gets its value
         let mut params = Vec::new();
         for field in fields.iter_mut().filter(|f| f.value.is_none()) {
-            params.push(Param { name: field.name.clone(), ty: field.ty.clone(), ty_span: field.ty_span.clone(), value: None, mutable: false, refine: None });
+            params.push(Param { name: field.name.clone(), ty: field.ty.clone(), ty_span: field.ty_span.clone(), value: None, mutable: false, refine: None, only_called: false });
             field.value = Some(Box::new(Expr::new(ExprKind::Identifier(field.name.clone()), field.ty_span.clone())));
         }
         match from_fields {
@@ -1997,6 +2000,7 @@ impl Parser {
                 value: None,
                 mutable,
                 refine: None,
+                only_called: false,
             };
         }
 
@@ -2022,6 +2026,7 @@ impl Parser {
             value: default_value,
             mutable,
             refine,
+            only_called: false,
         }
     }
 

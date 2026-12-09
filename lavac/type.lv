@@ -2,6 +2,7 @@ import std::option::{Option};
 import llvm;
 import codegen_ctx;
 import std::string::{Print};
+import span;
 
 pub enum Type {
   Array => {
@@ -75,4 +76,11 @@ impl Print for Type {
       Type::Void => "void"
     }
   }
+}
+
+/// A type as written in the source, like `int32` in `let x: int32 = 5;`, with
+/// where it's written for errors about it.
+pub class TypeName {
+  pub type: Type;
+  pub span: Span;
 }

@@ -428,8 +428,15 @@ pub struct Sema {
     /// top-level code can't move them out, the function could run afterwards.
     used_globals: RefCell<HashSet<String>>,
     /// Whether a lambda's body is checked, then [`Sema::globals`] are the
-    /// variables around it, which it can only read.
+    /// variables around it, which it can only read, unless it's [`Sema::in_ref_lambda`].
     in_lambda: bool,
+    /// Whether the lambda being checked uses the variables around it in
+    /// place, so it may change them, see [`ExprKind::Lambda`]'s `by_ref`.
+    in_ref_lambda: bool,
+    /// Set by a call right before checking a lambda written for a parameter
+    /// the function only calls, which makes it use its captures in place.
+    /// Taken by [`Sema::check_lambda`], so lambdas inside it don't see it.
+    next_lambda_by_ref: bool,
     /// Who owns the value the patterns being checked bind into, see [`Owner`].
     pattern_owner: Owner,
     /// Names bound by `value is pattern` expressions that are still in scope,
@@ -570,7 +577,7 @@ impl Sema {
             generic_functions: HashMap::new(), generic_types: HashMap::new(), type_instances: HashMap::new(),
             pending_instances: Vec::new(), instances: Vec::new(), type_subst: HashMap::new(), expected_type: None,
             moved: HashSet::new(), borrowed: HashSet::new(), binding_roots: HashMap::new(),
-            globals: HashSet::new(), used_globals: RefCell::new(HashSet::new()), in_lambda: false,
+            globals: HashSet::new(), used_globals: RefCell::new(HashSet::new()), in_lambda: false, in_ref_lambda: false, next_lambda_by_ref: false,
             pattern_owner: Owner::Temporary, is_bindings: Vec::new(), known: HashMap::new(), known_used: HashSet::new(), known_lost: HashSet::new(), keep_is_bindings: false, borrowing: false, field_object: false,
             source: Rc::from(""), module: String::new(), current_return_type: None, oversized_literals: HashMap::new(), loop_depth: 0,
             externs: HashMap::new(), handles: HashSet::new(), handle_bases: HashMap::new(), method_target: None, method_target_used: Cell::new(false), imported_modules: Vec::new(), module_names: HashMap::new(), plain_names: HashMap::new(), ambiguous: HashMap::new(), aliases: HashMap::new(), imported_items: Vec::new(),
@@ -802,9 +809,10 @@ impl Sema {
     }
 
     /// Panics if `name` is a variable from around the lambda being checked,
-    /// which it can't change, it only has a copy.
+    /// which it can't change, it only has a copy. A lambda using its captures
+    /// in place can change them.
     fn check_not_captured(&self, name: &str, span: &Span) {
-        if self.in_lambda && self.globals.contains(name) && self.borrowed.contains(name) {
+        if self.in_lambda && !self.in_ref_lambda && self.globals.contains(name) && self.borrowed.contains(name) {
             diagnostic::throw(
                 format!("a lambda can't change '{}', it only gets a copy of it when it's made", name),
                 Some(span.clone()), &self.source);
@@ -3088,6 +3096,7 @@ impl Sema {
         };
 
         let declared: Vec<Type> = params.iter().filter(|p| p.name != "self").map(|p| p.ty.clone()).collect();
+        let only_called: Vec<bool> = params.iter().filter(|p| p.name != "self").map(|p| p.only_called).collect();
         // Lambdas need the types of their parameters, so they're checked last, with
         // the type arguments the other arguments gave
         let deferred: Vec<bool> = args.iter().enumerate().map(|(i, arg)| self.needs_function_type(arg, declared.get(i))).collect();
@@ -3134,6 +3143,8 @@ impl Sema {
             for (i, arg) in args.iter_mut().enumerate().filter(|(i, _)| deferred[*i]) {
                 // `func(&T) -> U` with what's known, like `func(&int32) -> U`. The rest is inferred from the lambda
                 let expected = self.in_template_context(known.clone(), &generic, |sema| sema.canonicalize_type(&declared[i], span));
+                // A lambda for a parameter the function only calls can't outlive the call
+                self.next_lambda_by_ref = only_called[i] && matches!(arg.kind, ExprKind::Lambda { .. });
                 self.check_expr_expecting(arg, &expected);
             }
         }
@@ -3911,7 +3922,20 @@ impl Sema {
     ///
     /// Panics if the condition has another type.
     fn check_condition(&mut self, condition: &mut Expr, context: &'static str) {
-        let ty = self.check_expr_expecting(condition, &Type::Bool);
+        // A condition only reads its value: a variable or field in it isn't moved, so one
+        // that isn't a bool gets that error instead of one about moving it
+        let is_place = matches!(condition.kind, ExprKind::Identifier(_) | ExprKind::FieldAccess { .. } | ExprKind::Index { .. });
+        let mut ty = if is_place {
+            self.check_borrowed(condition, Some(&Type::Bool))
+        } else {
+            self.check_expr_expecting(condition, &Type::Bool)
+        };
+        // A `&bool` is the bool it refers to
+        if matches!(&ty, Type::Ref(inner) if **inner == Type::Bool) {
+            condition.ty = ty;
+            read_through(condition);
+            ty = Type::Bool;
+        }
         if ty != Type::Bool {
             SemanticError::TypeMismatch {
                 lhs: ty,
@@ -5093,7 +5117,25 @@ impl Sema {
                         self.check_borrowed(lhs, None)
                     }
                 };
-                self.check_expr_expecting(rhs, &lhs_ty);
+                // `p = value` with a `mut p: &T` and a `T` replaces the value `p` refers to,
+                // like `mut &self` of an enum does. A `&T` still makes `p` refer to another value
+                let through = match (&lhs.kind, &lhs_ty) {
+                    (ExprKind::Identifier(name), Type::Ref(inner)) if name != "self" && self.lent_mutably(name) => Some((**inner).clone()),
+                    _ => None,
+                };
+                self.check_expr_expecting(rhs, through.as_ref().unwrap_or(&lhs_ty));
+                let lhs_ty = match through {
+                    Some(inner) if rhs.ty != lhs_ty => {
+                        // The whole value is new, fields moved out of it have values again
+                        let prefix = format!("{}.", place_name(lhs));
+                        self.moved.retain(|moved| !moved.starts_with(&prefix));
+                        let lhs_span = lhs.span.clone();
+                        let reference = std::mem::replace(lhs.as_mut(), Expr::new(ExprKind::Boolean(false), lhs_span.clone()));
+                        **lhs = Expr { kind: ExprKind::Deref(Box::new(reference)), span: lhs_span, ty: inner.clone() };
+                        inner
+                    }
+                    _ => lhs_ty,
+                };
                 self.coerce(rhs, &lhs_ty);
                 let rhs_ty = rhs.ty.clone();
                 if lhs_ty != rhs_ty {
@@ -5598,6 +5640,8 @@ impl Sema {
                                 if borrowed {
                                     self.check_borrowed(arg, Some(&def.ty));
                                 } else {
+                                    // A lambda for a parameter the function only calls can't outlive the call
+                                    self.next_lambda_by_ref = def.only_called && matches!(arg.kind, ExprKind::Lambda { .. });
                                     self.check_expr_expecting(arg, &def.ty);
                                 }
                             }
@@ -6253,7 +6297,7 @@ impl Sema {
             .collect();
         let args = params.iter().map(|p| Expr::new(ExprKind::Identifier(p.name.clone()), span.clone())).collect();
         let call = Expr::new(ExprKind::FunctionCall { name: name.clone(), type_args: vec![], params: args, receiver: None, mangled: None }, span);
-        expr.kind = ExprKind::Lambda { params, body: Block::of_value(call), captures: Vec::new() };
+        expr.kind = ExprKind::Lambda { params, body: Block::of_value(call), captures: Vec::new(), by_ref: false };
     }
 
     /// Whether `arg`, for a parameter of type `declared`, needs to know the
@@ -6347,11 +6391,20 @@ impl Sema {
     ///
     /// # Panics
     ///
-    /// Panics if a parameter's type is unknown, the body has an error, or it
-    /// uses `self` or a slice from around it.
+    /// A lambda written right in a call for a parameter the function only
+    /// calls uses the variables around it in place instead, see
+    /// [`Sema::next_lambda_by_ref`]. It may change them and use `self`, but
+    /// not move them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a parameter's type is unknown, the body has an error, or a
+    /// lambda getting copies uses `self` or a slice from around it.
     fn check_lambda(&mut self, expr: &mut Expr, expected: Option<&Type>) -> Type {
+        let in_place = std::mem::take(&mut self.next_lambda_by_ref);
         let span = expr.span.clone();
-        let ExprKind::Lambda { params, body, captures } = &mut expr.kind else { unreachable!() };
+        let ExprKind::Lambda { params, body, captures, by_ref } = &mut expr.kind else { unreachable!() };
+        *by_ref = in_place;
         let (expected_params, expected_ret) = match expected {
             Some(Type::Function { params, ret }) => (Some(params.clone()), Some((**ret).clone()).filter(is_concrete)),
             _ => (None, None),
@@ -6387,7 +6440,12 @@ impl Sema {
         // gives a copy of the `T`. Like for a function and its globals, the ones it uses
         // are collected in `used_globals`
         let outer = self.scope.clone();
-        let inner = outer.iter().map(|(name, (ty, _))| (name.clone(), (captured_type(ty), false))).collect();
+        // In place it sees them like the code around it, with their types and whether they're `mut`
+        let inner = if in_place {
+            outer.clone()
+        } else {
+            outer.iter().map(|(name, (ty, _))| (name.clone(), (captured_type(ty), false))).collect()
+        };
         let prev_scope = std::mem::replace(&mut self.scope, inner);
         let prev_globals = std::mem::replace(&mut self.globals, outer.keys().cloned().collect());
         let prev_used = std::mem::take(self.used_globals.get_mut());
@@ -6398,6 +6456,7 @@ impl Sema {
         // `Unknown` until the first `return` or the value says it
         let prev_return = std::mem::replace(&mut self.current_return_type, Some(expected_ret.unwrap_or(Type::Unknown)));
         let prev_in_lambda = std::mem::replace(&mut self.in_lambda, true);
+        let prev_in_ref_lambda = std::mem::replace(&mut self.in_ref_lambda, in_place);
         // A lambda can run later, when the places known here may have changed
         let prev_known = std::mem::take(&mut self.known);
         for (param, ty) in params.iter().zip(&param_types) {
@@ -6457,16 +6516,21 @@ impl Sema {
         self.loop_depth = prev_loops;
         self.current_return_type = prev_return;
         self.in_lambda = prev_in_lambda;
+        self.in_ref_lambda = prev_in_ref_lambda;
         self.known = prev_known;
 
         let mut names: Vec<String> = used.into_iter().collect();
         names.sort();
         for name in names {
-            let Some((ty, _)) = outer.get(&name) else { continue };
-            if name == "self" {
+            let Some((ty, mutable)) = outer.get(&name) else { continue };
+            // The call may change them through the lambda, what's known about them may not hold after it
+            if in_place && *mutable {
+                self.forget_known_root(&name);
+            }
+            if name == "self" && !in_place {
                 diagnostic::throw("lambdas can't use 'self' yet, put what they need into a variable first", Some(span.clone()), &self.source);
             }
-            if matches!(captured_type(ty), Type::Slice(_)) {
+            if matches!(captured_type(ty), Type::Slice(_)) && !in_place {
                 diagnostic::throw(format!("a lambda can't keep the slice '{}', pass it as a parameter instead", name), Some(span.clone()), &self.source);
             }
             // Making the lambda reads it, to copy it

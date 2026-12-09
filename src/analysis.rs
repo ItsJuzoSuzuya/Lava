@@ -1499,6 +1499,13 @@ impl<'a> Walker<'a> {
                         self.expr(lhs);
                         self.mutate_root(object);
                     }
+                    // `p = value` through a `mut p: &T` writes the value `p` refers to
+                    ExprKind::Deref(inner) => match &inner.kind {
+                        ExprKind::Identifier(name) => if let Some(def) = self.lookup(name) {
+                            self.reference(lhs.span.clone(), def, RefKind::Write);
+                        }
+                        _ => self.expr(lhs),
+                    }
                     _ => self.expr(lhs),
                 }
             }

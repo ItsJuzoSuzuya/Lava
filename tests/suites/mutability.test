@@ -235,3 +235,78 @@ func change(n: int32) {
 }
 --- error
 Tried reassigning a value to the unmutable Variable 'n'
+
+=== mut & parameter gets a new value for the caller
+func change(mut n: &int32) {
+  n = 99;
+}
+mut x: int32 = 1;
+change(&x);
+print(x);
+--- output
+99
+
+=== mut & parameter replaces an enum with data
+enum Kind {
+  Name => String,
+  Error,
+}
+func fail(mut k: &Kind) {
+  k = Kind::Error;
+}
+mut k = Kind::Name("pip");
+fail(&k);
+print(k is Kind::Error);
+--- output
+true
+
+=== mut & parameter replaces a String
+func rename(mut s: &String) {
+  s = s + "!";
+}
+mut s: String = "pip";
+rename(&s);
+print(s);
+--- output
+pip!
+
+=== mut & parameter replaces a class object
+class Point {
+  pub x: int32 = x;
+  Constructor(x: int32);
+}
+func reset(mut p: &Point) {
+  p = Point(0);
+}
+mut p = Point(5);
+reset(&p);
+print(p.x);
+--- output
+0
+
+=== mut & parameter given a reference refers to it instead
+func pick(mut n: &int32, other: &int32) -> int32 {
+  n = other;
+  n + 0
+}
+mut a: int32 = 1;
+let b: int32 = 2;
+print(pick(&a, &b));
+print(a);
+--- output
+2
+1
+
+=== & parameter without mut can't get a new value
+func change(n: &int32) {
+  n = 99;
+}
+--- error
+Tried reassigning a value to the unmutable Variable 'n'
+
+=== mut & parameter needs a value of its type
+func change(mut n: &int32) {
+  n = true;
+}
+--- error
+type 'int32' does not match 'bool' in assignment

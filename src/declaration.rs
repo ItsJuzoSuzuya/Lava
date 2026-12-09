@@ -190,6 +190,7 @@ impl Declare for Declaration {
                             value: None,
                             mutable: false,
                             refine: None,
+                            only_called: false,
                         }])
                     };
                     let fn_type = Type::Enum(name.to_string()).to_fn_type(&param_types, ctx);
