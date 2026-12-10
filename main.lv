@@ -2,12 +2,12 @@
 class String {
   len: int32;
 
-  func len(self) -> Bogus {
-    return self.len;
+  func len(self){
+    return;
   }
 }
 
-let str = String(20);
+mut str = String(20);
 print(str.len());
 
 return 1;

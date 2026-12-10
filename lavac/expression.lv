@@ -259,7 +259,8 @@ pub class Block {
   /// if there's none, like for `{ return x; }`.
   pub value: Option<Expression>;
 
-  pub func codegen_body(&self, ctx: &CodegenContext) -> Option<Value> {
+  pub func codegen_body(&self, mut ctx: &CodegenContext) -> Option<Value> {
+    ctx.push_scope();
     for stmt in self.stmts {
       if ctx.builder.get_insert_block().has_terminator()
         break;
@@ -270,6 +271,7 @@ pub class Block {
       return None;
     if self.value is Some(value) 
       return value.codegen(ctx);
+    ctx.pop_scope();
 
     return None;
   }

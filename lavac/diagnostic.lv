@@ -131,8 +131,9 @@ pub enum SemanticError {
     span: Span,
   },
   EmptyArrayUndefined => Span,
-  FunctionExistsAlready => {
-    function: String,
+  DeclarationExistsAlready => {
+    context: String,
+    decl: String,
     span: Span
   }
   IfBranchMismatch => {
@@ -166,10 +167,6 @@ pub enum SemanticError {
     ty: type::Type, 
     span: Span 
   }
-  ReturnValueMissing => {      
-    ty: type::Type,
-    span: Span
-  },
   MixedSignedness => {
     expr: String,
     span: Span
@@ -178,8 +175,13 @@ pub enum SemanticError {
     feature: String,
     span: Span
   },
+  PrintVoid => Span,
   ReassignToImmutableVariable => {
     name: String,
+    span: Span
+  },
+  ReturnValueMissing => {      
+    ty: type::Type,
     span: Span
   },
   TypeMismatch => {
@@ -206,7 +208,6 @@ pub enum SemanticError {
     class_ty: String,
     span: Span
   },
-
   WrongArgCount => {
     function: String,
     expected: uint64,
@@ -217,19 +218,20 @@ pub enum SemanticError {
   pub func message(&self) -> String {
     match self {
       SemanticError::ArrayElementMismatch(expected, got, _) => "array element is '" + got.to_string() + "', but the first element made it '" + expected.to_string() + "'"
-      SemanticError::EmptyArrayUndefined(_) => "empty arrays have no defined use case"
-      SemanticError::FunctionExistsAlready(function, _) => "The function '" + function + "' already exists"
       SemanticError::ConstantExpected(context, _) => context + " must be constant"
+      SemanticError::EmptyArrayUndefined(_) => "empty arrays have no defined use case"
+      SemanticError::DeclarationExistsAlready(ctx, decl, _) => ctx + " '" + decl + "' already exists"
       SemanticError::IfBranchMismatch(then_ty, else_ty, _) => "'if' and 'else' have different types: 'if' gives '" + then_ty.to_string() + "', but 'else' gives '" + else_ty.to_string() + "'"
       SemanticError::InvalidOperands(op, lhs, rhs, _) => "The '" + op.to_string() + "' operation can't be used on '" + lhs.to_string() + "' and '" + rhs.to_string() + "'"
       SemanticError::IntegerOverflow(expr, ty, _) => "'" + expr + "' overflows '" + ty.to_string() + "'"
       SemanticError::IntUnfit(value, ty, _) => "'" + value + "' doesn't fit into '" + ty.to_string() + "'"
       SemanticError::InvalidUnary(op, ty, _) => "'" + op.to_string() + "' can't be used on '" + ty.to_string() + "'"
       SemanticError::MissingReturn(function, ty, _) => "'" + function + "' doesn't return '" + ty.to_string() + "'"
-      SemanticError::ReturnValueMissing(ty, _) => "function must return with '" + ty.to_string() + "'"
       SemanticError::MixedSignedness(expr, _) => "can't combine signed and unsigned values in '" + expr + "', convert one with 'as'"
       SemanticError::NotImplementedYet(feature, _) => feature + " not implemented yet"
+      SemanticError::PrintVoid(_) => "can't print this value"
       SemanticError::ReassignToImmutableVariable(var, _) => "'" + var + "' can't be changed, declare it with `mut`"
+      SemanticError::ReturnValueMissing(ty, _) => "function must return with '" + ty.to_string() + "'"
       SemanticError::TypeMismatch(type, expected, context, _) => "expected '" + expected.to_string() + "' " + context +  ", got '" + type.to_string() + "'"
       SemanticError::UndefinedFunction(obj_ty, function, _) => "unknown function '" + function + "'" + 
           (match obj_ty { 
@@ -248,17 +250,18 @@ pub enum SemanticError {
       SemanticError::ArrayElementMismatch(_,_,span) => span
       SemanticError::ConstantExpected(_, span) => span
       SemanticError::EmptyArrayUndefined(span) => span
-      SemanticError::FunctionExistsAlready(_, span) => span
+      SemanticError::DeclarationExistsAlready(_, _, span) => span
       SemanticError::IfBranchMismatch(_, _, span) => span
       SemanticError::IntegerOverflow(_, _, span) => span
       SemanticError::IntUnfit(_, _, span) => span
       SemanticError::InvalidUnary(_,_,span) => span
       SemanticError::InvalidOperands(_, _, _, span) => span
       SemanticError::MissingReturn(_, _, span) => span
-      SemanticError::ReturnValueMissing(_, span) => span
       SemanticError::MixedSignedness(_,span) => span
       SemanticError::NotImplementedYet(_, span) => span
+      SemanticError::PrintVoid(span) => span
       SemanticError::ReassignToImmutableVariable(_, span) => span
+      SemanticError::ReturnValueMissing(_, span) => span
       SemanticError::TypeMismatch(_,_,_,span) => span
       SemanticError::UndefinedFunction(_, _, span) => span 
       SemanticError::UnknownVariable(_, span) => span

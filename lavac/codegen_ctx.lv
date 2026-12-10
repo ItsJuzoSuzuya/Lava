@@ -30,13 +30,24 @@ pub class CodegenContext {
   }
 
   pub func load_variable(&self, name: String) -> Option<Value> {
-    let variable = self.scopes[self.scopes.len() - 1].get(name) ?? return None;
-    return self.builder.build_load(variable.llvm_type, variable.address, name.clone());
+    mut i = self.scopes.len();
+    while i > 0 {
+      i -= 1;      
+      if self.scopes[i].get(name) is Some(var)
+        return self.builder.build_load(var.llvm_type, var.address, name.clone());
+    }
+    return None;
   }
 
   pub func store_variable(&self, var: String, val: Value) {
-    if self.scopes[self.scopes.len() - 1].get(var) is Some(v) 
-      self.builder.build_store(val, v.address);
+    mut i = self.scopes.len();
+    while i > 0 {
+      i -= 1;      
+      if self.scopes[i].get(var) is Some(v) {
+        self.builder.build_store(val, v.address);
+        return;
+      }
+    }
   }
 
   pub func field_index(&self, field: String, struct: String) -> Option<uint64> {

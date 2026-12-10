@@ -33,7 +33,6 @@ pub class Program {
 
     mut sema_errs = Vector<SemanticError>();
     mut sema = Sema(&sema_errs);
-
     mut i: uint64 = 0;
     while i < asts.len() {
       sema.check(asts[i]);

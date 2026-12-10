@@ -17,9 +17,41 @@ import declaration;
 pub class Sema {
   pub errors: &Vector<SemanticError>;
 
-  scopes: Vector<Scope> = [Scope()];
+  fn_ctx: FunctionCtx = FunctionCtx(Type::Int(32, true)); 
   functions: HashMap<String, SemaFunction> = HashMap();
   classes: HashMap<String, SemaClass> = HashMap();
+
+  pub func declare(mut &self, ast: &Vector<Statement>) {
+    for stmt in ast {
+      if stmt.kind is StmtKind::Declaration(dec)
+        self.declare_decl(dec);
+    }
+  }
+
+  func declare_decl(mut &self, decl: &Declaration) {
+    match decl.ty {
+      DeclarationType::Function(args,_,return_ty) => {
+        if self.functions.get(decl.name) is Some {
+          self.error(SemanticError::DeclarationExistsAlready("function", decl.name, decl.span));
+          return;
+        }
+        let ty = return_ty is Some(ty) ? ty.type : Type::Void;
+        self.functions.set(decl.name, SemaFunction(ty, args.map((_) => Type::Unchecked)))
+      }
+      DeclarationType::Class(fields, methods) => {
+        if self.classes.get(decl.name) is Some {
+          self.error(SemanticError::DeclarationExistsAlready("class", decl.name, decl.span));
+          return;
+        }
+
+        self.functions.set(decl.name, SemaFunction(Type::Class(decl.name), fields.map((f) => f.type.type)));
+
+        methods.for_each((m) => self.declare_decl(m));
+        self.classes.set(decl.name, SemaClass(fields.clone()));
+      }
+    }
+     
+  }
 
   pub func check(mut &self, ast: &Vector<Statement>) {
     for stmt in ast {
@@ -55,16 +87,18 @@ pub class Sema {
       } 
       StmtKind::Print(value) => {
         self.check_expr(value);
+        if value.ty is Type::Void 
+          self.error(SemanticError::PrintVoid(value.span));
       } 
       StmtKind::Expression(expr) => {
         self.check_expr(expr);
       }
       StmtKind::Declaration(decl) => self.check_decl(decl)
       StmtKind::Return(val) => { 
-        if val is Some(val) 
-          self.check_as(val, self.scope().return_type ?? Type::Void, "in return statement");
-        else if self.scope().return_type is Some(ty)
-          self.error(SemanticError::ReturnValueMissing(ty, stmt.span));
+        if val is Some(v) 
+          self.check_as(v, self.fn_ctx.return_type, "in return statement");
+        else if self.fn_ctx.return_type is not Type::Void
+          self.error(SemanticError::ReturnValueMissing(self.fn_ctx.return_type, stmt.span));
       }
       StmtKind::Value(val) => {
         self.check_expr(val);
@@ -137,33 +171,26 @@ pub class Sema {
   }
 
   func check_block(mut &self, mut block: &Block) {
+    self.fn_ctx.scopes.push(Scope());
+
     self.check(block.stmts);
     if block.value is Some(val) 
       self.check_expr(val);
+
+    self.fn_ctx.scopes.pop();
   }
 
   func check_decl(mut &self, mut decl: &Declaration) {
     match decl.ty {
       DeclarationType::Function(args, body, return_ty) => {
         args.for_each((a) => self.check_type(a.type));
-        if self.functions.get(decl.name) is Some {
-          self.error(SemanticError::FunctionExistsAlready(decl.name, decl.span));
-          return;
-        }
-
         if return_ty is Some(ty)
           self.check_type(ty);
 
         let fn_ty = return_ty is Some(ty) ? ty.type : Type::Void;
 
-        self.functions.set(decl.name, SemaFunction(fn_ty, args.map((a) => a.type.type)));
-
-        let outer = self.scopes;
-        self.scopes = [Scope()];
-        // `None` for a function without a return type, so a bare `return;` is fine in it
-        self.scope().return_type = None;
-        if return_ty is Some(ty)
-          self.scope().return_type = ty.type;
+        let outer = self.fn_ctx;
+        self.fn_ctx = FunctionCtx(fn_ty);
         args.for_each((a) => self.scope().variables.set(a.name, SemaVariable(a.type.type, false)));
 
         self.check(body.stmts);
@@ -177,17 +204,14 @@ pub class Sema {
           self.check_expr(value);
         }
 
-        self.scopes = outer;
+        self.fn_ctx = outer;
       },
       DeclarationType::Class(fields, methods) => {
-        self.classes.set(decl.name, SemaClass(fields.clone()));
         for field in fields {
           self.check_type(field.type);
           if field.default is Some(val)
             self.check_as(val, field.type.type, "in field");
         }
-
-        self.functions.set(decl.name, SemaFunction(Type::Class(decl.name), fields.map((f) => f.type.type)));
 
         for method in methods {
           self.check_decl(method);
@@ -225,7 +249,7 @@ pub class Sema {
       None => method
     };
 
-    let skip: uint64= receiver is Some ? 1 : 0;
+    let skip: uint64 = receiver is Some ? 1 : 0;
     match self.functions.get(method_fn) {
       Some(function) => {
         if args.len() + skip != function.args.len() {
@@ -395,14 +419,14 @@ pub class Sema {
   }
 
   func scope(&self) -> &Scope {
-    return self.scopes.last();
+    return self.fn_ctx.scopes.last();
   }
 
   func variable(&self, name: String) -> Option<&SemaVariable> {
-    mut i = self.scopes.len();
+    mut i = self.fn_ctx.scopes.len();
     while i > 0 {
       i -= 1;      
-      if self.scopes[i].variables.get(name) is Some(var)
+      if self.fn_ctx.scopes[i].variables.get(name) is Some(var)
         return var;
     }
     return None;
@@ -434,6 +458,12 @@ pub class SemaFunctionCall {
 
 pub class Scope {
   pub variables: HashMap<String, SemaVariable> = HashMap();
-  pub return_type: Option<Type> = Type::Int(32, true);
+}
+
+pub class FunctionCtx {
+  pub scopes: Vector<Scope> = [Scope()];
+  pub return_type: Type = ty;
+
+  Constructor(ty: Type);
 }
 
