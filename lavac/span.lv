@@ -1,4 +1,4 @@
-pub class Span {
+pub struct Span {
   pub line: uint32 = line;
   pub col: uint32 = col;
   pub len: uint32 = len;

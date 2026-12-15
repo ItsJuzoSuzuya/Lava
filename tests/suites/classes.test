@@ -878,11 +878,11 @@ class Q {
   Constructor(x: int32);
 
   pub func give(&self) -> int32 {
-    return take(self);
+    return take(self.clone());
   }
 
   pub func again(&self) -> Result<Q, String> {
-    return self;
+    return self.clone();
   }
 }
 func take(q: Q) -> int32 {
@@ -963,3 +963,411 @@ let b = Bag();
 print(Peek(0).look(&b));
 --- output
 10
+
+=== a class without heap memory moves too
+class Point {
+  pub x: int32;
+  pub y: int32;
+}
+let p = Point(1, 2);
+let q = p;
+print(p.x);
+--- error
+use of moved value 'p'
+
+=== a clone of a moved class stays usable
+class Point {
+  pub x: int32;
+  pub y: int32;
+}
+let p = Point(1, 2);
+let q = p.clone();
+print(p.x + q.y);
+--- output
+3
+
+=== a struct is copied, also out of a field and into a function
+struct Span {
+  pub line: int32;
+  pub col: int32;
+}
+class Token {
+  pub span: Span;
+  pub text: String;
+
+  pub func line(&self) -> int32 {
+    let span = self.span;
+    return span.line;
+  }
+}
+func col(s: Span) -> int32 {
+  return s.col;
+}
+let t = Token(Span(1, 2), "x");
+let a = t.span;
+let b = a;
+print(a.line + b.col);
+print(col(a) + col(a));
+print(t.line());
+--- output
+3
+4
+1
+
+=== a change to a copy of a struct doesn't change the original
+struct Name {
+  pub text: String;
+  pub n: int32;
+}
+let a = Name("hi", 1);
+mut b = a;
+b.n = 5;
+print(a.n);
+print(b.n);
+print(a.text + b.text);
+--- output
+1
+5
+hihi
+
+=== a generic struct is copied
+struct Pair<A, B> {
+  pub a: A;
+  pub b: B;
+}
+let p = Pair(1, "x");
+let q = p;
+print(p.a + q.a);
+print(p.b);
+--- output
+2
+x
+
+=== a returned struct variable is moved out, not copied
+struct Name {
+  pub text: String;
+  pub n: int32;
+}
+func make(t: String) -> Name {
+  let name = Name(t, 1);
+  return name;
+}
+func trailing(t: String) -> Name {
+  let name = Name(t, 2);
+  name
+}
+func pass(n: Name) -> Name {
+  if n.n > 5 {
+    return n;
+  }
+  let m = n;
+  return m;
+}
+let a = make("a" + "b");
+let b = trailing("c" + "d");
+let c = pass(a);
+print(a.text + b.text + c.text);
+print(c.n);
+--- output
+abcdab
+1
+
+=== a struct behind a reference is copied where a value is taken
+import std::path::{Path};
+struct Span {
+  pub line: int32;
+}
+class Graph {
+  pub main: Path;
+  pub span: Span;
+}
+func build(main: &Path, span: &Span) -> Graph {
+  return Graph(main, span);
+}
+let p = Path("a/b.lv");
+let s = Span(3);
+let g = build(&p, &s);
+print(g.main.file_name());
+print(p.file_name());
+print(g.span.line + s.line);
+--- output
+b.lv
+b.lv
+6
+
+=== anything that's copied is copied out of a reference too
+import std::option::{Option};
+enum Ty {
+  Int,
+  Name => String,
+  Ref => Shared<Ty>,
+}
+func show(t: Ty) -> String {
+  match t {
+    Ty::Int => { return "int"; }
+    Ty::Name(n) => { return n; }
+    Ty::Ref(_) => { return "ref"; }
+  }
+}
+func peel(ty: Ty) -> Ty {
+  let target = match ty {
+    Ty::Ref(inner) => inner.get()
+    other => other
+  };
+  return target;
+}
+func first(s: &String) -> String {
+  return s;
+}
+func pair(p: &(int32, String)) -> (int32, String) {
+  return p;
+}
+func opt(o: &Option<String>) -> Option<String> {
+  return o;
+}
+func pick(a: &String, b: String, first: bool) -> String {
+  let s = if first { a } else { b };
+  return s;
+}
+let r = Ty::Ref(shared(Ty::Name("ab")));
+print(show(peel(r)));
+let s = "x" + "y";
+print(first(&s) + s);
+let p = (1, "z");
+print(pair(&p).1 + p.1);
+let o = Option::Some("o");
+print(opt(&o) is Some);
+print(pick(&s, "w", true) + pick(&s, "w", false));
+--- output
+ab
+xyxy
+zz
+true
+xyw
+
+=== a &String goes to C without a copy
+extern func puts(s: String) -> int32;
+class Box {
+  pub s: String;
+}
+func say(s: &String) {
+  puts(s);
+}
+func say_field(b: &Box) {
+  puts(&b.s);
+}
+let t = "a" + "b";
+say(&t);
+say(&t);
+let b = Box("c" + "d");
+say_field(&b);
+say(&b.s);
+print(t + b.s);
+--- output
+ab
+ab
+cd
+cd
+abcd
+
+=== a method gets no more arguments than it takes, self isn't one
+class A {
+  pub x: int32;
+
+  pub func f(&self, y: int32) -> int32 {
+    return y;
+  }
+}
+let a = A(1);
+print(a.f(2, 3));
+--- error
+Too many arguments provided for function 'f'
+
+=== a class behind a reference isn't taken without a clone
+import std::vector::{Vector};
+func count(v: Vector<int32>) -> uint64 {
+  return v.len();
+}
+func pass(v: &Vector<int32>) -> uint64 {
+  return count(v);
+}
+print(pass(&Vector<int32>()));
+--- error
+type '&vector::Vector<int32>' does not match 'vector::Vector<int32>' in function argument, it's only borrowed, use '.clone()' for a copy
+
+=== the last use of a copied variable moves it, where that's safe
+import std::vector::{Vector};
+struct Loc {
+  pub file: String;
+  pub line: int32;
+
+  pub func file_ref(&self) -> &String {
+    return &self.file;
+  }
+}
+class Diag {
+  pub loc: Loc;
+}
+func take(l: Loc) -> int32 {
+  return l.line;
+}
+func both(l: Loc, n: int32) -> int32 {
+  return l.line + n;
+}
+func main() {
+  mut out = Vector<Diag>();
+  mut i = 0;
+  while i < 3 {
+    let location = Loc("f" + "x", i);
+    out.push(Diag(location));
+    i += 1;
+  }
+  print(out.get(2).loc.file);
+
+  let outer = Loc("o" + "k", 7);
+  mut sum = 0;
+  while sum < 21 {
+    sum += take(outer);
+  }
+  print(outer.file);
+
+  let r = Loc("re" + "f", 1);
+  let name = r.file_ref();
+  take(r);
+  print(name);
+
+  let t = Loc("tw" + "o", 4);
+  print(both(t, t.line));
+
+  let b = Loc("br" + "anch", 2);
+  if sum > 100 {
+    take(b);
+  } else {
+    print(b.file);
+  }
+
+  let c = Loc("cap" + "ture", 5);
+  let f = () => c.line;
+  take(c);
+  print(f());
+
+  mut re = Loc("a" + "b", 1);
+  take(re);
+  re = Loc("c" + "d", 2);
+  print(re.file);
+
+  // The same name declared again is a variable of its own
+  while i < 5 {
+    let location = Loc("tw" + "o", i);
+    out.push(Diag(location));
+    i += 1;
+  }
+  print(out.get(4).loc.file);
+  let sh = Loc("out" + "er", 1);
+  take(sh);
+  if i > 2 {
+    let sh = Loc("in" + "ner", 2);
+    take(sh);
+  } else {
+    let sh = Loc("el" + "se", 3);
+    take(sh);
+  }
+  print(sh.file);
+  mut q = 0;
+  while q < 2 {
+    take(sh);
+    let sh = Loc("fr" + "esh", 2);
+    take(sh);
+    q += 1;
+  }
+}
+--- output
+fx
+ok
+ref
+8
+branch
+5
+cd
+two
+outer
+
+=== a matched variable moves only once its bindings are done
+enum Kind {
+  Name => String,
+  Number => int32,
+  Other,
+}
+struct Token {
+  pub kind: Kind;
+  pub line: int32;
+}
+func take(t: Token) -> int32 {
+  return t.line;
+}
+func arm_without_binding(t: Token) -> int32 {
+  match t.kind {
+    Kind::Number(n) => { return n; }
+    _ => { return take(t); }
+  }
+}
+func binding_used_after(t: Token) -> String {
+  match t.kind {
+    Kind::Name(name) => {
+      take(t);
+      return name;
+    }
+    _ => { return "-"; }
+  }
+}
+func binding_done_before(t: Token) -> String {
+  match t.kind {
+    Kind::Name(name) => {
+      let copy = name + "!";
+      take(t);
+      return copy;
+    }
+    _ => { return "-"; }
+  }
+}
+func with_is(t: Token) -> String {
+  if t.kind is Kind::Name(n) {
+    take(t);
+    return n;
+  }
+  return "-";
+}
+func with_bind(t: Token) -> String {
+  t.kind bind Kind::Name(n) ?? return "-";
+  take(t);
+  return n;
+}
+print(arm_without_binding(Token(Kind::Other, 7)));
+print(binding_used_after(Token(Kind::Name("a" + "b"), 1)));
+print(binding_done_before(Token(Kind::Name("c" + "d"), 1)));
+print(with_is(Token(Kind::Name("e" + "f"), 1)));
+print(with_bind(Token(Kind::Name("g" + "h"), 1)));
+--- output
+7
+ab
+cd!
+ef
+gh
+
+=== a struct can't hold a value that moves
+import std::vector::{Vector};
+struct Bag {
+  items: Vector<int32>;
+}
+--- error
+'Bag' is a struct, so it's copied, but its field 'items' is a 'vector::Vector<int32>', which moves. Make 'Bag' a class
+
+=== a generic struct can't be made with a type that moves
+import std::vector::{Vector};
+struct Pair<A, B> {
+  pub a: A;
+  pub b: B;
+}
+let p = Pair(1, Vector<int32>());
+--- error
+which moves. Make 'Pair' a class

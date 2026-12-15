@@ -5,7 +5,7 @@ extern "open" func c_open(path: String, flags: int32, ..) -> int32;
 extern "close" func c_close(file: int32) -> int32;
 extern "access" func c_access(path: String, mode: int32) -> int32;
 
-pub class Path {
+pub struct Path {
   buffer: String = start;
 
   Constructor(start: String = "");

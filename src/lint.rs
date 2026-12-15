@@ -53,6 +53,9 @@ pub fn lint(index: &Index, modules: &[CheckedModule]) -> Vec<Warning> {
     warnings
 }
 
+/// Bytes above which copying a struct on every use is worth a warning.
+const LARGE_STRUCT: usize = 64;
+
 /// Unused, needlessly mutable and badly named declarations.
 fn lint_names(index: &Index, files: &[usize], warnings: &mut Vec<Warning>) {
     for def in &index.defs {
@@ -65,7 +68,25 @@ fn lint_names(index: &Index, files: &[usize], warnings: &mut Vec<Warning>) {
         }
         let mut warn = |code, message: String| warnings.push(Warning { file, span: def.span.clone(), message, code });
         let ignored = name.starts_with('_');
-        let used = def.reads > 0;
+        // Writing to a `mut &` parameter gives the caller a new value, that's a use too
+        let used = def.reads > 0 || (def.kind == DefKind::Param && def.writes > 0 && matches!(def.ty, Type::Ref(_)));
+
+        // `mut s = self.span; s.len = 5;` with a struct changes the copy only
+        let read = def.reads > def.field_writes;
+        let lost_change = def.kind == DefKind::Variable && !ignored && !read && (def.writes > 0 || def.mutations > 0);
+        if let Some(place) = def.copy_of.as_ref().filter(|_| lost_change) {
+            warn("lost_change", format!("the change to '{}' is lost: it's a copy of '{}' and never read. Change '{}' directly",
+                name, place, place));
+            continue;
+        }
+
+        // A struct is copied on every use, a big one makes that slow
+        if def.kind == DefKind::Class && index.is_struct(&def.ty) {
+            if let Some(size) = index.size_of(&def.ty).filter(|&size| size > LARGE_STRUCT) {
+                warn("large_struct", format!("'{}' is a struct of about {} bytes, it's copied on every use. Make it a class if that's too slow",
+                    name, size));
+            }
+        }
 
         match def.kind {
             DefKind::Variable if !ignored && !used => {
@@ -105,7 +126,8 @@ fn lint_names(index: &Index, files: &[usize], warnings: &mut Vec<Warning>) {
                     warn("unused_mut", format!("'{}' doesn't change 'self', it can take '&self'",
                         function.map(|f| f.name.as_str()).unwrap_or("method")));
                 }
-            } else {
+            } else if def.kind == DefKind::Variable || function.is_some_and(|f| f.has_body && !f.in_trait) {
+                // A trait fixes the parameters of its methods, a declaration without a body has nothing to change them
                 warn("unused_mut", format!("'{}' is never changed, it can be declared with 'let'", name));
             }
         }

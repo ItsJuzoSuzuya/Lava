@@ -4,24 +4,22 @@ import llvm;
 import span;
 import std::option::{Option};
 import token;
-import lexer;
 import operators;
 import std::string::{Print};
-import expression;
 
-pub class Diagnostic {
+pub struct Diagnostic {
   pub error: CompileError;
   pub location: Option<Location>;
 }
 
-pub class Location {
+pub struct Location {
   pub file: Path;
   pub span: Span;
 }
 
 impl Print for Location {
   pub func to_string(&self) -> String {
-    let span = self.span;
+    let span = self.span.clone();
     return self.file.to_string() + ":" + span.line.to_string() + ":" + span.col.to_string();
   }
 }
@@ -136,11 +134,16 @@ pub enum SemanticError {
     decl: String,
     span: Span
   }
+  FieldWithoutValue => {
+    field: String,
+    span: Span
+  },
   IfBranchMismatch => {
     then_ty: type::Type,
     else_ty: type::Type,
     span: Span
   },
+  InitOutsideField => Span,
   InvalidOperands => {
     op: BinaryOp,
     lhs: type::Type,
@@ -176,6 +179,10 @@ pub enum SemanticError {
     span: Span
   },
   PrintVoid => Span,
+  PrivateFunctionCall => {
+    function: String,
+    span: Span
+  },
   ReassignToImmutableVariable => {
     name: String,
     span: Span
@@ -204,6 +211,10 @@ pub enum SemanticError {
     class_ty: String,
     span: Span
   },
+  UnknownInitParam => {
+    param: String,
+    span: Span
+  },
   UnknownClass => {
     class_ty: String,
     span: Span
@@ -221,7 +232,9 @@ pub enum SemanticError {
       SemanticError::ConstantExpected(context, _) => context + " must be constant"
       SemanticError::EmptyArrayUndefined(_) => "empty arrays have no defined use case"
       SemanticError::DeclarationExistsAlready(ctx, decl, _) => ctx + " '" + decl + "' already exists"
+      SemanticError::FieldWithoutValue(field, _) => "field '" + field + "' has no value, give it a default or a constructor parameter named '" + field + "'"
       SemanticError::IfBranchMismatch(then_ty, else_ty, _) => "'if' and 'else' have different types: 'if' gives '" + then_ty.to_string() + "', but 'else' gives '" + else_ty.to_string() + "'"
+      SemanticError::InitOutsideField(_) => "`init` only exists in a field's default, where it holds the constructor's parameters"
       SemanticError::InvalidOperands(op, lhs, rhs, _) => "The '" + op.to_string() + "' operation can't be used on '" + lhs.to_string() + "' and '" + rhs.to_string() + "'"
       SemanticError::IntegerOverflow(expr, ty, _) => "'" + expr + "' overflows '" + ty.to_string() + "'"
       SemanticError::IntUnfit(value, ty, _) => "'" + value + "' doesn't fit into '" + ty.to_string() + "'"
@@ -230,6 +243,7 @@ pub enum SemanticError {
       SemanticError::MixedSignedness(expr, _) => "can't combine signed and unsigned values in '" + expr + "', convert one with 'as'"
       SemanticError::NotImplementedYet(feature, _) => feature + " not implemented yet"
       SemanticError::PrintVoid(_) => "can't print this value"
+      SemanticError::PrivateFunctionCall(function, _) => "call to private function: '" + function + "'",
       SemanticError::ReassignToImmutableVariable(var, _) => "'" + var + "' can't be changed, declare it with `mut`"
       SemanticError::ReturnValueMissing(ty, _) => "function must return with '" + ty.to_string() + "'"
       SemanticError::TypeMismatch(type, expected, context, _) => "expected '" + expected.to_string() + "' " + context +  ", got '" + type.to_string() + "'"
@@ -240,6 +254,7 @@ pub enum SemanticError {
 
       SemanticError::UnknownVariable(name, _) => "'" + name + "' is an undefined variable"
       SemanticError::UnknownField(field, class_ty, _) => "'" + field+ "' doesn't exist as a field in '" + class_ty + "'"
+      SemanticError::UnknownInitParam(param, _) => "'" + param + "' isn't a parameter of the constructor"
       SemanticError::UnknownClass(class_ty, _) => "'" + class_ty + "' is an undefined class"
       SemanticError::WrongArgCount(function, expected, got, _) => "'" + function + "' takes " + expected.to_string() + " arguments, but got " + got.to_string()
     }
@@ -251,7 +266,9 @@ pub enum SemanticError {
       SemanticError::ConstantExpected(_, span) => span
       SemanticError::EmptyArrayUndefined(span) => span
       SemanticError::DeclarationExistsAlready(_, _, span) => span
+      SemanticError::FieldWithoutValue(_, span) => span
       SemanticError::IfBranchMismatch(_, _, span) => span
+      SemanticError::InitOutsideField(span) => span
       SemanticError::IntegerOverflow(_, _, span) => span
       SemanticError::IntUnfit(_, _, span) => span
       SemanticError::InvalidUnary(_,_,span) => span
@@ -260,12 +277,14 @@ pub enum SemanticError {
       SemanticError::MixedSignedness(_,span) => span
       SemanticError::NotImplementedYet(_, span) => span
       SemanticError::PrintVoid(span) => span
+      SemanticError::PrivateFunctionCall(_, span) => span
       SemanticError::ReassignToImmutableVariable(_, span) => span
       SemanticError::ReturnValueMissing(_, span) => span
       SemanticError::TypeMismatch(_,_,_,span) => span
       SemanticError::UndefinedFunction(_, _, span) => span 
       SemanticError::UnknownVariable(_, span) => span
-      SemanticError::UnknownField(_, _, span) => span 
+      SemanticError::UnknownField(_, _, span) => span
+      SemanticError::UnknownInitParam(_, span) => span
       SemanticError::UnknownClass(_, span) => span 
       SemanticError::WrongArgCount(_, _, _, span) => span
     }
@@ -276,12 +295,15 @@ pub enum LexError {
   TokenNotImplemented => Token,
   FloatLiteralToBig => Token,
   IntLiteralToBig => Token 
+  UnterminatedString => Token
+  
 
   pub func message(&self) -> String {
     match self {
       LexError::TokenNotImplemented(token) => "Token is not implemented in the Lexer: " + token.kind.to_string()
       LexError::FloatLiteralToBig(f) => "Float literal was too big: " + f.kind.to_string()
       LexError::IntLiteralToBig(f) => "Int literal was too big: " + f.kind.to_string()
+      LexError::UnterminatedString(err) => "Unterminated String: " + err.kind.to_string()
     }
   }
 
@@ -290,6 +312,7 @@ pub enum LexError {
       LexError::TokenNotImplemented(token) => token.span
       LexError::FloatLiteralToBig(f) => f.span
       LexError::IntLiteralToBig(f) => f.span
+      LexError::UnterminatedString(err) => err.span
     }
   }
 } 

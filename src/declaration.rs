@@ -68,6 +68,9 @@ pub enum DeclarationKind {
         type_params: Vec<TypeParam>,
         fields: Vec<Field>,
         methods: Vec<Declaration>,
+        /// Declared with `struct`: its values are copied instead of moved, so
+        /// its fields all have to be copyable.
+        is_struct: bool,
     },
     Enum {
         name: String,

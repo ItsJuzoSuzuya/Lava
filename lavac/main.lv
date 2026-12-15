@@ -44,7 +44,7 @@ func main() -> int32 {
 }
 
 func main_file(file: &String) -> Path {
-  let path = Path(file.clone());
+  let path = Path(file);
   
   if path.is_dir() 
     return path.join("main.lv");
@@ -77,7 +77,7 @@ func build_command(args: &Vector<String>) -> ExitCode {
 
 }
 
-func build(main: Path, output: Option<Path>) -> Result<Path, (Vector<Diagnostic>, HashMap<Path, String>)> {
+func build(main: &Path, output: Option<Path>) -> Result<Path, (Vector<Diagnostic>, HashMap<Path, String>)> {
   let dir = main.parent();
   let name = main.file_stem();
   let build_dir = dir.join("build");
@@ -88,7 +88,7 @@ func build(main: Path, output: Option<Path>) -> Result<Path, (Vector<Diagnostic>
   let executable = output ?? build_dir.join(name);
   let context = Context();
 
-  let program = Program(CodegenContext(&context));
+  mut program = Program(CodegenContext(&context));
   let graph = ModuleGraph(main);
   if program.build(graph, executable) is Err(errs)
     return Err(errs, graph.sources);
@@ -98,7 +98,7 @@ func build(main: Path, output: Option<Path>) -> Result<Path, (Vector<Diagnostic>
   return executable;
 }
 
-func run_file(file: Path) -> ExitCode {
+func run_file(file: &Path) -> ExitCode {
   let build = build(file, None);
   match build {
     Ok(executable) => process::run(executable.to_string()) ?? ExitCode::Failed

@@ -89,6 +89,23 @@ impl Display for StmtKind {
 
 impl Codegen for Stmt {
     fn codegen<'ctx, 'a>(&self, ctx: &'a mut CodegenContext<'ctx>) -> Option<Box<BasicValueEnum<'ctx>>> {
+        // Temporaries live until the statement ends: a reference into one, like the
+        // `&String` of `print(text.split(' ').get(1))`, is used until then
+        let mark = ctx.temporaries.len();
+        let value = self.codegen_kind(ctx);
+        // After a `return` or `break` they were freed on the way out already
+        let open = ctx.builder.get_insert_block().and_then(|b| b.get_terminator()).is_none();
+        if open {
+            ctx.drop_temporaries(mark);
+        } else {
+            ctx.temporaries.truncate(mark);
+        }
+        value
+    }
+}
+
+impl Stmt {
+    fn codegen_kind<'ctx>(&self, ctx: &mut CodegenContext<'ctx>) -> Option<Box<BasicValueEnum<'ctx>>> {
         match &self.kind {
             StmtKind::Declaration(decl) => decl.codegen(ctx),
             StmtKind::Expression(expr) => {

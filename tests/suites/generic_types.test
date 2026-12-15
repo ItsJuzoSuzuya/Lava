@@ -160,7 +160,7 @@ class Box<T> {
   Constructor(value: T);
 
   pub func get(&self) -> T {
-    return self.value;
+    return self.value.clone();
   }
 }
 let inner = Box { value: 3 };
@@ -603,7 +603,7 @@ class Box<V> {
   }
 }
 --- error
-type 'V' does not match 'Enum(option::Option<&V>)' in function return type
+type 'V' does not match 'option::Option<&V>' in function return type
 
 === an unused generic class leaves what depends on its type to its uses
 import std::option::{Option};

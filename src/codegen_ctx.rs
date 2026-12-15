@@ -1,6 +1,6 @@
 use std::{collections::HashMap, path::Path};
 
-use inkwell::{AddressSpace, IntPredicate, basic_block::BasicBlock, builder::Builder, context::Context, module::{Linkage, Module}, targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, StructType}, values::{BasicValueEnum, FunctionValue, IntValue, PointerValue, StructValue}};
+use inkwell::{AddressSpace, IntPredicate, attributes::{Attribute, AttributeLoc}, basic_block::BasicBlock, builder::Builder, context::Context, module::{Linkage, Module}, passes::PassBuilderOptions, targets::{CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine}, types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FunctionType, StructType}, values::{BasicValueEnum, FunctionValue, IntValue, PointerValue, StructValue}};
 
 use crate::{expression::Pattern, field::Field, param::Param, runtime, span::Span, sym::{OwnedSlot, Symbol}, r#type::Type};
 
@@ -50,6 +50,10 @@ pub struct CodegenContext<'ctx> {
     pub module: Module<'ctx>,
     pub builder: Builder<'ctx>,
     pub machine: TargetMachine,
+    /// Whether the program gets AddressSanitizer checks, in debug builds. A
+    /// dangling reference, double free or access past a heap block then stops
+    /// it with a report instead of using wrong memory. See [`CodegenContext::sanitize_addresses`].
+    pub sanitize: bool,
 
     pub scope: HashMap<String, Symbol<'ctx>>,
     pub functions: HashMap<String, Vec<Param>>,
@@ -132,6 +136,7 @@ impl<'ctx> CodegenContext<'ctx> {
             module: context.create_module("mod"),
             builder: context.create_builder(),
             machine,
+            sanitize: false,
             scope: HashMap::new(),
             functions: HashMap::new(),
             classes: HashMap::new(),
@@ -1336,7 +1341,51 @@ impl<'ctx> CodegenContext<'ctx> {
             self.module.print_to_stderr();
             panic!("LLVM module verification failed:\n{}", e.to_string());
         }
+        if self.sanitize {
+            self.sanitize_addresses();
+        }
         self.machine.write_to_file(&self.module, FileType::Object, object)
             .unwrap_or_else(|e| panic!("error: can't write '{}': {}", object.display(), e));
+    }
+
+    /// Adds AddressSanitizer checks to every function with a body: each load
+    /// and store checks its memory is still allocated, so using freed memory
+    /// through a dangling reference stops the program with a report. The
+    /// program has to be linked with `-fsanitize=address`.
+    fn sanitize_addresses(&self) {
+        // Where ASan keeps its notes on memory depends on the platform
+        self.module.set_triple(&self.machine.get_triple());
+        self.module.set_data_layout(&self.machine.get_target_data().get_data_layout());
+
+        let kind = Attribute::get_named_enum_kind_id("sanitize_address");
+        let attribute = self.context.create_enum_attribute(kind, 0);
+        for function in self.module.get_functions().filter(|f| f.count_basic_blocks() > 0) {
+            function.add_attribute(AttributeLoc::Function, attribute);
+        }
+
+        // Memory that's never freed isn't reported, only memory that's used wrong.
+        // ASan asks the program for its default options through this function
+        let ptr_type = self.context.ptr_type(AddressSpace::default());
+        let options = self.module.add_function("__asan_default_options", ptr_type.fn_type(&[], false), None);
+        self.builder.position_at_end(self.context.append_basic_block(options, "entry"));
+        let text = self.builder.build_global_string_ptr("detect_leaks=0", "asan_options").unwrap();
+        self.builder.build_return(Some(&text.as_pointer_value())).unwrap();
+
+        // A report stops the program right away, what it printed before still has
+        // to show up: `setvbuf(stdout, NULL, _IOLBF, 0)` writes each line at once
+        let main = self.module.get_function("main").expect("the program has a main");
+        let first = main.get_first_basic_block().and_then(|b| b.get_first_instruction()).expect("main has code");
+        self.builder.position_before(&first);
+        let i32_type = self.context.i32_type();
+        let setvbuf = self.module.get_function("setvbuf").unwrap_or_else(|| self.module.add_function("setvbuf",
+            i32_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into(), self.context.i64_type().into()], false), None));
+        let stdout = self.module.get_global("stdout").unwrap_or_else(|| self.module.add_global(ptr_type, None, "stdout"));
+        let stream = self.builder.build_load(ptr_type, stdout.as_pointer_value(), "stdout").unwrap();
+        let line_buffered = i32_type.const_int(1, false);
+        self.builder.build_call(setvbuf, &[stream.into(), ptr_type.const_null().into(), line_buffered.into(),
+            self.context.i64_type().const_zero().into()], "").unwrap();
+
+        self.module.run_passes("asan", &self.machine, PassBuilderOptions::create())
+            .unwrap_or_else(|e| panic!("error: can't add the address checks: {}", e));
     }
 }

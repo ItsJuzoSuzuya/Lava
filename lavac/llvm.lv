@@ -1,54 +1,70 @@
 import std::option;
 import std::path::{Path};
 import std::option::{Option};
-import std::hashmap::{HashMap};
 import std::vector::{Vector};
 extern link "LLVM";
 
 pub extern type LLVMContextRef;
 pub extern func LLVMContextCreate() -> LLVMContextRef;
 pub extern func LLVMContextDispose(context: LLVMContextRef);
+/// Owns everything LLVM creates: types, constants, modules. Types and values of
+/// different contexts can't be mixed, the compiler uses one for everything.
 pub class Context {
   ref: LLVMContextRef = LLVMContextCreate();
 
-  pub func create_module(&self, name: String) -> Module {
+  /// Creates a new ['Module'] with the given name
+  pub func create_module(&self, name: &String) -> Module {
     return Module::new(name, self.ref);
   }
-
+  /// Creates a new ['Builder'] from this context. It isn't in any block yet,
+  /// call `position_at_end` before building instructions.
   pub func new_builder(&self) -> Builder {
     return LLVMCreateBuilderInContext(self.ref);
   }
 
-  pub func append_basic_block(&self, main_fn: Function, name: String) -> BasicBlock {
-    return LLVMAppendBasicBlockInContext(self.ref, main_fn, name);
+  /// Appends an empty ['BasicBlock'] named `name` at the end of the function `fn`
+  pub func append_basic_block(&self, fn: Function, name: &String) -> BasicBlock {
+    return LLVMAppendBasicBlockInContext(self.ref, fn, name);
   }
 
-  // types
+  // Types
+
+  /// `void`, the return type of a function that gives nothing
   pub func void_type(&self) -> VoidType {
     return LLVMVoidTypeInContext(self.ref);
   }
-  
+  /// An integer of `bits` bits, like `i32` for 32. LLVM ints have no sign,
+  /// the instructions decide whether they're signed (like `build_div` and `build_udiv`)
   pub func int_type(&self, bits: uint32) -> IntType {
     return IntType::new(self.ref, bits);
   }
-
+  /// `ptr`, a pointer to anything. Since LLVM 15 pointers don't know what they
+  /// point to, loads, stores and GEPs give the type instead
   pub func ptr_type(&self, address_space: AddressSpace) -> PointerType {
     return LLVMPointerTypeInContext(self.ref, address_space.value);
   }
-
+  /// `i1`, what comparisons give and branches take
   pub func bool_type(&self) -> IntType {
     return IntType::new(self.ref, 1);
   }
-
+  /// `[len x ty]`, `len` values of `ty` next to each other
   pub func array_type(&self, ty: Type, len: uint64) -> ArrayType {
     return ArrayType::new(ty, len);
   }
 
-  pub func struct_by_name(&self, name: String) -> Type {
+  /// The struct type `create_struct` made with this name. LLVM gives a null
+  /// type, not an error, if there's none
+  pub func struct_by_name(&self, name: &String) -> Type {
     return LLVMGetTypeByName2(self.ref, name);
   }
+  /// `{ fields... }`, an unnamed struct type. The same fields always give the same type
+  pub func struct_type(&self, fields: &[Type]) -> StructType {
+    return LLVMStructTypeInContext(self.ref, fields, fields.len() as uint32, 0);
+  }
 
-  pub func create_struct(&self, name: String, fields: &[Type]) {
+  /// Creates the named struct type `%name` with the types of its fields, in order.
+  /// Creating the same name twice makes a second type `%name.0`
+  pub func create_struct(&self, name: &String, fields: &[Type]) {
     let ty = LLVMStructCreateNamed(self.ref, name);
     LLVMStructSetBody(ty, fields, fields.len() as uint32, 0);
   }
@@ -64,35 +80,49 @@ pub extern func LLVMDumpModule(module: LLVMModuleRef);
 // Checks the module, gives 1 if something is wrong, 0 if it's valid. What's wrong is written
 // into `error`, with `action` 1 it's also printed to stderr, with 2 only written
 pub extern func LLVMVerifyModule(module: LLVMModuleRef, action: int32, error: &Option<String>) -> int32;
+/// One unit of compiled code, like one object file: its functions, globals and
+/// target. The compiler puts the whole program into one module.
 pub extern type Module: LLVMModuleRef {
-  pub func new(name: String, context: LLVMContextRef) -> Module {
+  /// Creates the module 'name' in 'context'
+  pub func new(name: &String, context: LLVMContextRef) -> Module {
     return LLVMModuleCreateWithNameInContext(name, context);
   }
 
-  pub func add_function(&self, name: String, fn_type: FunctionType, linkage: Linkage) -> Function {
+  /// Adds the function `name` without a body, so it can be called. Its body is
+  /// built by appending blocks to it. A second function with the same name gets
+  /// renamed to `name.1`, get the existing one with `get_function` instead
+  pub func add_function(&self, name: &String, fn_type: FunctionType, linkage: Linkage) -> Function {
     let fn = LLVMAddFunction(self, name, fn_type);
     LLVMSetLinkage(fn, linkage.to_int());
     return fn;
   }
 
-  pub func get_function(&self, name: String) -> Option<(Function, FunctionType)> {
+  /// Returns a registered function with its type
+  /// Is None if the provided function name isn't registered in this module
+  pub func get_function(&self, name: &String) -> Option<(Function, FunctionType)> {
     let function = LLVMGetNamedFunction(self, name) ?? return None;
     return (function, LLVMGlobalGetValueType(function));
   }
 
-  pub func write_to_file(&self, path: String, mut error: &Option<String>) -> int32 {
+  /// Writes this module's LLVM IR as text into `path`, like `main.ll`. For reading
+  /// it while debugging, `lli` runs it. 0 if it worked, else the message is in `error`
+  pub func write_to_file(&self, path: &String, mut error: &Option<String>) -> int32 {
     return LLVMPrintModuleToFile(self, path, error);
   }
 
-  pub func set_target(&self, triple: TargetTriple) {
+  /// Sets the target triple this module is compiled for, like "x86_64-pc-linux-gnu"
+  pub func set_target(&self, triple: &TargetTriple) {
     LLVMSetTarget(self, triple.arch);
   }
 
+  /// Sets the data layout of the target machine: sizes and alignments of types.
+  /// Should match the ['TargetMachine'] that compiles the module
   pub func set_layout(&self, layout: LLVMTargetDataRef) {
     LLVMSetModuleDataLayout(self, layout);
   }
 
-  // 2: the problems are only written into `error`, the caller reports them
+  /// Checks this module's IR, like that every block ends in a terminator and
+  /// types match. 1 if something is wrong, the message is written into `error`
   pub func verify(&self, mut error: &Option<String>) -> int32 {
     return LLVMVerifyModule(self, 2, error);
   }
@@ -103,52 +133,81 @@ pub extern func LLVMCreateBuilderInContext(context: LLVMContextRef) -> Builder;
 pub extern func LLVMDisposeBuilder(builder: LLVMBuilderRef);
 pub extern func LLVMPositionBuilderAtEnd(builder: Builder, block: BasicBlock);
 pub extern func LLVMGetUndef(ty: LLVMTypeRef) -> Value;
+/// Builds instructions at the end of the block it's positioned in. Every
+/// `build_` function adds one instruction there and gives its result. `name`
+/// is only the name of the result in the IR, like `%ref`, LLVM numbers it if it's taken.
 pub extern type Builder: LLVMBuilderRef {
-  pub func build_alloca(&self, llvm_type: LLVMTypeRef, name: String) -> Value {
+  /// Reserves room for one `llvm_type` on the stack of the current function and
+  /// gives its address, a `ptr`. Variables live there, read with `build_load`, written with `build_store`
+  pub func build_alloca(&self, llvm_type: LLVMTypeRef, name: &String) -> Value {
     return LLVMBuildAlloca(self, llvm_type, name);
   }
 
+  /// A copy of the struct or array value `into` with field `field_index` set to `value`.
+  /// `into` itself doesn't change, keep using the result
   pub func build_insertvalue(&self, into: Value, value: Value, field_index: uint32) -> Value {
     return LLVMBuildInsertValue(self, into, value, field_index, "insert");
   }
 
+  /// Writes `value` to the memory at the `ptr` `address`
   pub func build_store(&self, value: Value, address: Value) -> Value {
     return LLVMBuildStore(self, value, address);
   }
 
-  pub func build_load(&self, llvm_type: LLVMTypeRef, address: Value, name: String) -> Value {
+  /// Reads a `llvm_type` from the memory at the `ptr` `address`. The type has to be
+  /// given, a `ptr` doesn't know what it points to
+  pub func build_load(&self, llvm_type: LLVMTypeRef, address: Value, name: &String) -> Value {
     return LLVMBuildLoad2(self, llvm_type, address, name);
   }
 
+  /// The address of field `index` of the struct of type `ty` at `address`. Only
+  /// computes it, read or write the field with `build_load` or `build_store`
+  pub func build_struct_gep(&self, ty: Type, address: Value, index: uint32) -> Value {
+    return LLVMBuildStructGEP2(self, ty, address, index, "gep");
+  }
+
+  /// Makes the next instructions go at the end of `block`
   pub func position_at_end(&self, block: BasicBlock) {
     LLVMPositionBuilderAtEnd(self, block);
   }
 
+  /// The block the next instructions go into
   pub func get_insert_block(&self) -> BasicBlock {
     return LLVMGetInsertBlock(self);
   }
 
+  /// The kind of `fn_type`'s return type, an `LLVMTypeKind` like 0 for `void`.
+  /// Not the type itself
   pub func get_return_type(&self, fn_type: FunctionType) -> int32 {
     let r_ty = LLVMGetReturnType(fn_type);
     return LLVMGetTypeKind(r_ty);
   }
 
+  /// Jumps to `then_bb` if the `i1` `condition` is true, else to `else_bb`. Ends the block
   pub func build_conditional_branch(&self, condition: Value, then_bb: BasicBlock, else_bb: BasicBlock) {
     LLVMBuildCondBr(self, condition, then_bb, else_bb);
   }
 
+  /// Jumps to `dest`. Ends the block
   pub func build_br(&self, dest: BasicBlock) {
     LLVMBuildBr(self, dest);
   }
 
+  /// Marks a place the program can never get to, like after a call that exits.
+  /// Ends the block
   pub func build_unreachable(&self) {
     LLVMBuildUnreachable(self);
   }
 
+  /// A value of type `ty` that depends on which block jumped here, like the result
+  /// of an `if`. Add a value per incoming block with `LLVMAddIncoming`. Has to come
+  /// first in its block
   pub func build_phi(&self, ty: Type) -> Value {
     return LLVMBuildPhi(self, ty, "val");
   }
 
+  /// Returns `value` from the function, or nothing with `None` for a `void` one.
+  /// Ends the block
   pub func build_return(&self, value: Option<Value>) -> Value {
     return match value {
       Some(val) => LLVMBuildRet(self, val)
@@ -156,50 +215,73 @@ pub extern type Builder: LLVMBuilderRef {
     };
   }
 
-  pub func build_const_str_ptr(&self, string: String, name: String) -> Value {
+  /// Puts `string` into the program as a constant global with a 0 at the end and gives
+  /// a `ptr` to its first char, like a C string for `printf`
+  pub func build_const_str_ptr(&self, string: &String, name: &String) -> Value {
     return LLVMBuildGlobalStringPtr(self, string, name);
   }
 
-  pub func build_add(&self, lhs: Value, rhs: Value, name: String) -> Value {
+  /// Reserves room for one `ty` on the heap with `malloc` and gives its address, a `ptr`
+  pub func build_malloc(&self, ty: Type) -> Value {
+    return LLVMBuildMalloc(self, ty, "malloc");
+  }
+
+  /// Allocates a fixed 'size' of 'element's on the heap
+  pub func build_array_malloc(&self, element: Type, size: Value) -> Value {
+    return LLVMBuildArrayMalloc(self, element, size, "buf");
+  }
+
+  // Arithmetic, both sides have to be ints of the same type
+  pub func build_add(&self, lhs: Value, rhs: Value, name: &String) -> Value {
     return LLVMBuildAdd(self, lhs, rhs, name);
   }
 
-  pub func build_sub(&self, lhs: Value, rhs: Value, name: String) -> Value {
+  pub func build_sub(&self, lhs: Value, rhs: Value, name: &String) -> Value {
     return LLVMBuildSub(self, lhs, rhs, name);
   }
 
-  pub func build_mul(&self, lhs: Value, rhs: Value, name: String) -> Value {
+  pub func build_mul(&self, lhs: Value, rhs: Value, name: &String) -> Value {
     return LLVMBuildMul(self, lhs, rhs, name);
   }
 
-  pub func build_div(&self, lhs: Value, rhs: Value, name: String) -> Value {
+  /// `lhs / rhs` of signed ints, rounded towards zero
+  pub func build_div(&self, lhs: Value, rhs: Value, name: &String) -> Value {
     return LLVMBuildSDiv(self, lhs, rhs, name);
   }
 
-  pub func build_udiv(&self, lhs: Value, rhs: Value, name: String) -> Value {
+  /// `lhs / rhs` of unsigned ints
+  pub func build_udiv(&self, lhs: Value, rhs: Value, name: &String) -> Value {
     return LLVMBuildUDiv(self, lhs, rhs, name);
   }
 
-  pub func build_icmp(&self, predicate: int32, lhs: Value, rhs: Value, name: String) -> Value {
+  /// Compares two ints, gives an `i1`. `predicate` like `CompareOp::SLT.to_int()`,
+  /// which also says if they're compared signed or unsigned
+  pub func build_icmp(&self, predicate: int32, lhs: Value, rhs: Value, name: &String) -> Value {
     return LLVMBuildICmp(self, predicate, lhs, rhs, name);
   }
 
-  pub func build_mod(&self, lhs: Value, rhs: Value, name: String) -> Value {
+  /// `lhs % rhs` of signed ints, the remainder has the sign of `lhs`
+  pub func build_mod(&self, lhs: Value, rhs: Value, name: &String) -> Value {
     return LLVMBuildSRem(self, lhs, rhs, name);
   }
 
-  pub func build_umod(&self, lhs: Value, rhs: Value, name: String) -> Value {
+  /// `lhs % rhs` of unsigned ints
+  pub func build_umod(&self, lhs: Value, rhs: Value, name: &String) -> Value {
     return LLVMBuildURem(self, lhs, rhs, name);
   }
 
-  pub func build_neg(&self, value: Value, name: String) -> Value {
+  /// `-value`, `0 - value`
+  pub func build_neg(&self, value: Value, name: &String) -> Value {
     return LLVMBuildNeg(self, value, name);
   }
 
-  pub func build_not(&self, value: Value, name: String) -> Value {
+  /// Flips every bit of `value`. On an `i1` that's a logical not
+  pub func build_not(&self, value: Value, name: &String) -> Value {
     return LLVMBuildNot(self, value, name);
   }
 
+  /// An array value of type `ty` holding `values`, inserted one by one into an
+  /// undefined array. Takes the values out of `values`
   pub func build_array(&self, ty: Type, mut values: Vector<Value>) -> Value {
     mut array = LLVMGetUndef(ty);
     mut i: uint32 = 0;
@@ -210,13 +292,15 @@ pub extern type Builder: LLVMBuilderRef {
     return array;
   }
 
+  /// Field or element `index` of the struct or array **value** `value`. For one
+  /// behind a `ptr`, use `build_struct_gep` and `build_load` instead
   pub func extract_value(&self, value: Value, index: uint32) -> Value {
     return LLVMBuildExtractValue(self, value, index, "ext");
   }
 
   /// Widens the int `value` to the int type `ty`: a signed one keeps its 
   /// sign, an unsigned one gets zeros
-  pub func build_int_extend(&self, value: Value, ty: Type, signed: bool, name: String) -> Value {
+  pub func build_int_extend(&self, value: Value, ty: Type, signed: bool, name: &String) -> Value {
     return signed
       ? LLVMBuildSExt(self, value, ty, name)
       : LLVMBuildZExt(self, value, ty, name);
@@ -224,41 +308,61 @@ pub extern type Builder: LLVMBuilderRef {
 }
 
 pub extern type LLVMTypeRef;
+/// An LLVM type, like `i32`, `ptr` or `%Point`. The more specific types below
+/// are all one, so they can be passed where a `Type` is expected.
 pub extern type Type: LLVMTypeRef {
+  /// The type of a function returning this type and taking `params`. A
+  /// `variadic` one takes more arguments after them, like `printf`
   pub func as_fn_type(&self, params: &[Type], variadic: bool) -> FunctionType {
     return LLVMFunctionType(self, params, params.len() as uint32, variadic ? 1 : 0);
   }
 }
+/// The type of a function: its return type and parameter types
 pub extern type FunctionType: Type;
+/// `ptr`, see `Context.ptr_type`
 pub extern type PointerType: Type;
+/// A struct type, like `%Point = type { i32, i32 }`
 pub extern type StructType: Type;
+/// `void`
 pub extern type VoidType: Type;
+/// `[n x T]`
 pub extern type ArrayType: Type {
+  /// `[length x element]`
   pub func new(element: Type, length: uint64) -> ArrayType {
     return LLVMArrayType2(element, length);
   }
 }
+/// `iN`, an int of N bits without a sign
 pub extern type IntType: Type {
-  // An integer type of `size` bits, like 32 for `i32`
+  /// An integer type of `size` bits, like 32 for `i32`
   pub func new(context: LLVMContextRef, size: uint32) -> IntType {
     return LLVMIntTypeInContext(context, size);
   }
 
+  /// The constant `val` of this type. A negative number is passed as its two's
+  /// complement in `val`, with `sign_extend` true
   pub func const_int(&self, val: uint64, sign_extend: bool) -> Value {
     return LLVMConstInt(self, val, sign_extend ? 1 : 0);
   }
 }
 
 pub extern type LLVMValueRef;
+/// Anything that has a value in LLVM: constants, results of instructions,
+/// parameters, globals and functions
 pub extern type Value: LLVMValueRef;
+/// A function of a ['Module'], declared with `Module.add_function`
 pub extern type Function: Value {
+  /// Its ['FunctionType']
   pub func get_type(&self) -> FunctionType {
     return LLVMGlobalGetValueType(self);
   }
 }
 
-pub class Variable {
+/// A variable of the compiled program as codegen keeps it
+pub struct Variable {
+  /// Where it's stored, the `ptr` from `build_alloca`
   pub address: Value;
+  /// The LLVM type of its value, what `build_load` reads from `address`
   pub llvm_type: Type;
   pub ty: Type;
   pub is_mut: bool;
@@ -266,23 +370,30 @@ pub class Variable {
 
 pub extern type LLVMBasicBlockRef;
 pub extern func LLVMAppendBasicBlockInContext(context: LLVMContextRef, function: Value, name: String) -> BasicBlock;
-pub extern func LLVMGetBasicBlockParent(BB: LLVMBasicBlockRef) -> Function;
-pub extern func LLVMGetBasicBlockTerminator(BB: LLVMBasicBlockRef) -> Option<Value>;
+pub extern func LLVMGetBasicBlockParent(bb: LLVMBasicBlockRef) -> Function;
+pub extern func LLVMGetBasicBlockTerminator(bb: LLVMBasicBlockRef) -> Option<Value>;
 pub extern func LLVMGetInsertBlock(builder: LLVMBuilderRef) -> BasicBlock;
+/// A list of instructions in a function that runs from the top to its last one,
+/// the terminator: a return or a jump to another block. Every block needs one.
 pub extern type BasicBlock: LLVMBasicBlockRef {
+  /// The function this block is in
   pub func get_parent(&self) -> Function {
     return LLVMGetBasicBlockParent(self);
   }
 
+  /// Whether the block already ends in a return or a jump. Nothing may come
+  /// after that, the next instructions need a new block
   pub func has_terminator(&self) -> bool {
     return LLVMGetBasicBlockTerminator(self).is_some();
   }
 }
 
-// AddressSpace
-pub class AddressSpace {
+/// Which memory a pointer points into. 0, the `default`, is normal memory,
+/// others are only for targets like GPUs
+pub struct AddressSpace {
   pub value: uint32;
 
+  /// Normal memory, address space 0
   pub func default() -> AddressSpace {
     return AddressSpace(0);
   }
@@ -291,11 +402,15 @@ pub class AddressSpace {
 // Linkage
 pub extern func LLVMSetLinkage(global: Value, linkage: int32);
 pub extern func LLVMGetLinkage(global: Value);
+/// Who can see a function or global. `External` ones can be called from other
+/// object files, `Internal` and `Private` ones only from their own module, and
+/// LLVM may remove them if they're never used
 pub enum Linkage {
   External,
   Internal,
   Private
 
+  /// Its value in C, `LLVMLinkage`
   pub func to_int(&self) -> int32 {
     match self {
       Linkage::External => 0,
@@ -305,7 +420,7 @@ pub enum Linkage {
   }
 }
 
-/// Targets
+// Targets
 
 pub extern func LLVMSetTarget(module: LLVMModuleRef, triple: String);
 pub extern func LLVMGetDefaultTargetTriple() -> String;
@@ -417,8 +532,11 @@ pub enum LLVMCodeGenFileType {
   }
 }
 
+/// Turns a ['Module'] into machine code for one CPU.
 pub extern type TargetMachine: LLVMTargetMachineRef {
-  pub func create(target: Target, triple: TargetTriple) -> TargetMachine {
+  /// A machine for `target`, with the CPU and features of the machine the compiler
+  /// runs on. Not optimized, and position independent code (`PIC`) like Linux wants
+  pub func create(target: Target, triple: &TargetTriple) -> TargetMachine {
     let cpu = LLVMGetHostCPUName();
     let features = LLVMGetHostCPUFeatures();
     let level = LLVMCodeGenOptLevel::None.to_int();
@@ -427,11 +545,14 @@ pub extern type TargetMachine: LLVMTargetMachineRef {
     return LLVMCreateTargetMachine(target, triple.arch, cpu, features, level, reloc, code_model);
   }
 
+  /// This machine's data layout, for `Module.set_layout`
   pub func new_layout(&self) -> LLVMTargetDataRef {
     return LLVMCreateTargetDataLayout(self);
   }
 
-  pub func compile(&self, module: Module, path: Path) -> Option<String> {
+  /// Writes `module` as an object file to `path`, which `cc` links into a program.
+  /// `None` if it worked, else LLVM's message
+  pub func compile(&self, module: Module, path: &Path) -> Option<String> {
     mut error: Option<String> = None;
     LLVMTargetMachineEmitToFile(self, module, path.to_string(), LLVMCodeGenFileType::Object.to_int(), &error);
     return error;
@@ -439,7 +560,9 @@ pub extern type TargetMachine: LLVMTargetMachineRef {
 
 }
 
-pub class TargetTriple {
+/// What the code is compiled for: CPU architecture, vendor and system, like
+/// "x86_64-pc-linux-gnu". Despite its name `arch` is the whole triple
+pub struct TargetTriple {
   pub arch: String = LLVMGetDefaultTargetTriple();
 
   // The machine this runs on, like "x86_64-pc-linux-gnu"
@@ -451,11 +574,16 @@ pub class TargetTriple {
   }
 }
 
+/// A backend LLVM can compile for, like X86. It has to be registered first, with
+/// the `LLVMInitialize...` functions
 pub extern type Target: LLVMTargetRef {
-  pub func from_name(name: String) -> Option<Target> {
+  /// The registered target `name`, like "x86-64". `None` if there's none
+  pub func from_name(name: &String) -> Option<Target> {
     return LLVMGetTargetFromName(name);
   }
 
+  /// The registered target for `triple`. `None` if there's none, LLVM's
+  /// message is dropped
   pub func from_triple(triple: &TargetTriple) -> Option<Target> {
     mut target: Option<Target> = None;
     mut error: Option<String> = None;
@@ -468,9 +596,9 @@ pub extern type Target: LLVMTargetRef {
 
 
 
-// 0 if it worked
+// Writes the module as binary bitcode, like `main.bc`, for LLVM's tools. 0 if it worked
 pub extern func LLVMWriteBitcodeToFile(module: LLVMModuleRef, path: String) -> int32;
-// Prints what's wrong to stderr with `action` 1, gives 1 if something is
+// Checks one function, gives 1 if something is wrong. Prints what's wrong to stderr with `action` 1
 pub extern func LLVMVerifyFunction(function: Value, action: int32) -> int32;
 
 // Context Types
@@ -513,6 +641,8 @@ pub extern func LLVMBuildRetVoid(builder: LLVMBuilderRef) -> Value;
 pub extern func LLVMBuildBr(builder: LLVMBuilderRef, block: LLVMBasicBlockRef) -> Value;
 pub extern func LLVMBuildCondBr(builder: LLVMBuilderRef, condition: Value, then_block: LLVMBasicBlockRef, else_block: LLVMBasicBlockRef) -> Value;
 pub extern func LLVMBuildUnreachable(builder: LLVMBuilderRef) -> Value;
+pub extern func LLVMBuildMalloc(builder: LLVMBuilderRef, ty: Type, name: String) -> Value;
+pub extern func LLVMBuildArrayMalloc(builder: LLVMBuilderRef, element_type: Type, count: Value, name: String) -> Value;
 
 pub extern func LLVMBuildAdd(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
 pub extern func LLVMBuildSub(builder: LLVMBuilderRef, lhs: Value, rhs: Value, name: String) -> Value;
@@ -531,7 +661,7 @@ pub extern func LLVMBuildXor(builder: LLVMBuilderRef, lhs: Value, rhs: Value, na
 pub extern func LLVMBuildNeg(builder: LLVMBuilderRef, value: Value, name: String) -> Value;
 pub extern func LLVMBuildNot(builder: LLVMBuilderRef, value: Value, name: String) -> Value;
 
-// `predicate` like `LLVMIntPredicate::LLVMIntSLT.to_int()`
+// `predicate` like `CompareOp::SLT.to_int()`
 pub extern func LLVMBuildICmp(builder: LLVMBuilderRef, predicate: int32, lhs: Value, rhs: Value, name: String) -> Value;
 // `predicate` like `LLVMRealPredicate::LLVMRealOLT.to_int()`
 pub extern func LLVMBuildFCmp(builder: LLVMBuilderRef, predicate: int32, lhs: Value, rhs: Value, name: String) -> Value;
@@ -560,7 +690,8 @@ pub extern func LLVMBuildUIToFP(builder: LLVMBuilderRef, value: Value, ty: LLVMT
 pub extern func LLVMBuildFPToSI(builder: LLVMBuilderRef, value: Value, ty: LLVMTypeRef, name: String) -> Value;
 pub extern func LLVMBuildFPToUI(builder: LLVMBuilderRef, value: Value, ty: LLVMTypeRef, name: String) -> Value;
 
-// LLVMIntPredicate, how `LLVMBuildICmp` compares.
+/// LLVMIntPredicate, how `build_icmp` compares: `EQ` and `NEQ` for any ints,
+/// `U..` treats both as unsigned, `S..` as signed. Like `SLT` for signed `<`
 pub enum CompareOp {
   EQ,
   NEQ,

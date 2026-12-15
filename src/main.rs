@@ -13,6 +13,7 @@ mod codegen_ctx;
 mod diagnostic;
 mod lexer;
 mod lint;
+mod liveness;
 mod lsp;
 mod parser;
 mod expression;
@@ -29,8 +30,8 @@ const USAGE: &str = "\
 lava, the Lava compiler
 
 usage:
-  lava run [file] [-- args]     build and run a program, passing it args
-  lava build [file] [-o path]   build a program into an executable
+  lava run [file] [--release] [-- args]     build and run a program, passing it args
+  lava build [file] [--release] [-o path]   build a program into an executable
   lava lint [file]              check a program and print warnings
   lava new <name>               create a project in a new directory
   lava lsp                      run the language server on stdin and stdout
@@ -38,7 +39,12 @@ usage:
   lava version                  show the version
 
 [file] is the program's main file, `main.lv` in the current directory by
-default. Builds go into a `build` directory next to it.";
+default. Builds go into a `build` directory next to it.
+
+Builds are debug builds by default: using freed memory, like through a
+reference to a value that's gone, stops the program with a report. They
+need AddressSanitizer (libasan), which comes with gcc and clang. --release
+leaves these checks out.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -49,7 +55,8 @@ fn main() -> ExitCode {
             // Everything after `--` goes to the program
             let split = rest.iter().position(|a| *a == "--").unwrap_or(rest.len());
             let program_args = rest.get(split + 1..).unwrap_or(&[]);
-            main_file(&rest[..split]).and_then(|main| run(&main, program_args))
+            let (release, files) = release_flag(&rest[..split]);
+            main_file(&files).and_then(|main| run(&main, release, program_args))
         }
         ["build", rest @ ..] => build_command(rest),
         ["lint", rest @ ..] => main_file(rest).and_then(|main| lint(&main)),
@@ -92,23 +99,31 @@ fn main_file(args: &[&str]) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// `lava build [file] [-o path]`
+/// Whether `args` contain `--release`, and the other arguments.
+fn release_flag<'a>(args: &[&'a str]) -> (bool, Vec<&'a str>) {
+    let release = args.contains(&"--release");
+    (release, args.iter().copied().filter(|a| *a != "--release").collect())
+}
+
+/// `lava build [file] [--release] [-o path]`
 fn build_command(args: &[&str]) -> Result<ExitCode, String> {
-    let (files, output) = match args {
+    let (release, args) = release_flag(args);
+    let (files, output) = match args.as_slice() {
         [rest @ .., "-o", output] => (rest, Some(PathBuf::from(output))),
         rest => (rest, None),
     };
     let main = main_file(files)?;
-    let executable = build(&main, output)?;
+    let executable = build(&main, output, release)?;
     println!("built {}", executable.display());
     Ok(ExitCode::SUCCESS)
 }
 
 /// Builds the program starting at `main` into an executable, by default
-/// `build/<name>` next to `main`, and returns its path.
+/// `build/<name>` next to `main`, and returns its path. Without `release`
+/// it checks its memory accesses, see [`CodegenContext::sanitize`].
 ///
 /// Compile errors are printed, the returned error is then empty.
-fn build(main: &Path, output: Option<PathBuf>) -> Result<PathBuf, String> {
+fn build(main: &Path, output: Option<PathBuf>, release: bool) -> Result<PathBuf, String> {
     let dir = main.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = main.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "main".to_string());
     let build_dir = dir.join("build");
@@ -122,6 +137,7 @@ fn build(main: &Path, output: Option<PathBuf>) -> Result<PathBuf, String> {
         let context = Context::create();
         let mut graph = ModuleGraph::new(main);
         let mut program = Program::new(&context, &mut graph);
+        program.context.sanitize = !release;
         program.build(&object)
     });
     let libraries = match compiled {
@@ -138,6 +154,7 @@ fn build(main: &Path, output: Option<PathBuf>) -> Result<PathBuf, String> {
     };
 
     let linked = Command::new("cc").arg(&object).arg("-o").arg(&executable).arg("-lm")
+        .args((!release).then_some("-fsanitize=address"))
         .args(libraries.iter().map(|library| format!("-l{}", library))).status()
         .map_err(|e| format!("can't run the C compiler `cc` to link the program: {}", e))?;
     if !linked.success() {
@@ -147,9 +164,9 @@ fn build(main: &Path, output: Option<PathBuf>) -> Result<PathBuf, String> {
 }
 
 /// `lava run`: builds the program and runs it with the arguments `args`,
-/// exiting with its exit code.
-fn run(main: &Path, args: &[&str]) -> Result<ExitCode, String> {
-    let executable = build(main, None)?;
+/// exiting with its exit code. `release` leaves out the memory checks.
+fn run(main: &Path, release: bool, args: &[&str]) -> Result<ExitCode, String> {
+    let executable = build(main, None, release)?;
     // A path without a directory would be looked up in PATH
     let executable = if executable.is_relative() { Path::new(".").join(executable) } else { executable };
     let status = Command::new(&executable).args(args).status()

@@ -213,6 +213,43 @@ impl<T> Iterable<T> for Vector<T> {
   }
 }
 
+// `a + b`: a new vector with the elements of `a`, then copies of those of `b`.
+// Both stay as they are.
+impl<T> Add<&Vector<T>> for Vector<T> {
+  func add(&self, other: &Vector<T>) -> Vector<T> {
+    mut result = self.clone();
+    for item in other {
+      result.push(item.clone());
+    }
+    return result;
+  }
+}
+
+// `v + item`: a new vector with the elements of `v`, then `item`.
+impl<T> Add<T> for Vector<T> {
+  func add(&self, item: T) -> Vector<T> {
+    mut result = self.clone();
+    result.push(item);
+    return result;
+  }
+}
+
+// `a += b` adds copies of the elements of `b` to `a` itself.
+impl<T> AddAssign<&Vector<T>> for Vector<T> {
+  func add_assign(mut &self, other: &Vector<T>) {
+    for item in other {
+      self.push(item.clone());
+    }
+  }
+}
+
+// `v += item` is `v.push(item)`.
+impl<T> AddAssign<T> for Vector<T> {
+  func add_assign(mut &self, item: T) {
+    self.push(item);
+  }
+}
+
 // Goes through the elements of a `Vector`, see its `iter`.
 pub class VectorIter<T> {
   vector: &Vector<T> = vector;

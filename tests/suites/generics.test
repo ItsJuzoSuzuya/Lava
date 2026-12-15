@@ -640,4 +640,4 @@ func first<T>(items: &Vector<T>) -> T {
   return items;
 }
 --- error
-type '&Class(vector::Vector<T>)' does not match 'T' in function return type
+type '&vector::Vector<T>' does not match 'T' in function return type

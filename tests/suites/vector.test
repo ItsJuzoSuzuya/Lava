@@ -583,3 +583,73 @@ print(names.contains(&b));
 2
 0
 true
+
+=== + joins two vectors and keeps both
+import std::vector::{Vector};
+let a: Vector<int32> = [1, 2];
+let b: Vector<int32> = [3];
+let c = a + b;
+print(c.len());
+print(c[2]);
+print(a.len());
+print(b.len());
+--- output
+3
+3
+2
+1
+
+=== + with an element makes a new vector ending with it
+import std::vector::{Vector};
+let a: Vector<uint8> = [1];
+let b = a + 200;
+let c = a + b + 7;
+print(b[1]);
+print(c.len());
+print(c[3]);
+print(a.len());
+--- output
+200
+4
+7
+1
+
+=== += adds to the vector itself
+import std::vector::{Vector};
+mut a: Vector<String> = ["x"];
+let b: Vector<String> = ["y", "z"];
+a += b;
+a += "w";
+for s in a {
+  print(s);
+}
+print(b.len());
+--- output
+x
+y
+z
+w
+2
+
+=== += needs a mutable vector
+import std::vector::{Vector};
+let a = Vector<int32>();
+a += 5;
+--- error
+method 'add_assign' changes 'self', so 'a' has to be mutable
+
+=== + moves an element it adds
+import std::vector::{Vector};
+let inner = Vector<int32>();
+let outer = Vector<Vector<int32>>();
+let both = outer + inner;
+print(inner.len());
+--- error
+use of moved value 'inner'
+
+=== + with a value the vector can't take
+import std::vector::{Vector};
+let a = Vector<int32>();
+let b = a + "hi";
+--- error
+'vector::Vector<int32>' can't add a 'String', it needs an `impl Add<String> for vector::Vector<int32>`

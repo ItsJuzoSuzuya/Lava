@@ -28,6 +28,20 @@ pub class Lexer {
 
     let current = self.current();
     let start_point = self.position;
+    if current == '"' {
+      self.advance(); // opening '"'
+      while !self.at_end() && self.current() != '"' {
+        self.advance();
+      }
+      if self.at_end() {
+        let text = self.source.slice(start_point, self.position);
+        return Err(LexError::UnterminatedString(Token(TokenKind::Err(text), Span(line, col, text.len() as uint32))));
+      }
+      let string = self.source.slice(start_point + 1, self.position);
+      self.advance(); // closing '"'
+      let span = Span(line, col, (self.position - start_point) as uint32);
+      return Token(TokenKind::StringLiteral(string), span);
+    }
 
     if self.symbol() is Some(sym, len) {
       self.advance(len);
@@ -81,85 +95,14 @@ pub class Lexer {
   }
 
   pub func peek(mut &self) -> Result<Token, LexError> {
-    self.skip_blank();
-    if self.at_end() {
-      let span = Span(self.line, self.col, 0);
-      let token = Token(TokenKind::EOF, span);
-      return Ok(token);
-    }
-
     let line = self.line;
     let col = self.col;
-    let current = self.current();
     let start_point = self.position;
-
-    if self.symbol() is Some(sym, len) {
-      let span = Span(line, col, len);
-
-      self.position = start_point;
-      self.line = line;
-      self.col = col;
-      return Token(sym, span);
-    }
-
-    if is_alpha(current) || current == '_' {
-      while !self.at_end() && (is_alphanumeric(self.current()) || self.current() == '_') {
-        self.advance();
-      }
-      let word = self.source.slice(start_point, self.position);
-      let kind = TokenKind::from_string(word);
-      let span = Span(line, col, word.len() as uint32);
-
-      self.position = start_point;
-      self.line = line;
-      self.col = col;
-      return Ok(Token(kind, span));
-    }
-
-    if is_digit(current) {
-      while !self.at_end() && is_digit(self.current()) {
-        self.advance();
-      } 
-
-      // '.' signals floating point number
-      if self.current() == '.' {
-        self.advance();
-        while !self.at_end() && is_digit(self.current()) {
-          self.advance();
-        } 
-        
-        let number = self.source.slice(start_point, self.position);
-        let span = Span(line, col, number.len() as uint32);
-
-        self.position = start_point;
-        self.line = line;
-        self.col = col;
-        match number.try_as<float64>() {
-          Some(f64) => return Ok(Token(TokenKind::FloatLiteral(f64), span))
-          None => return Err(LexError::FloatLiteralToBig(Token(TokenKind::Err(number), span)))
-        }
-      }
-      
-      // If not float then int
-      let number = self.source.slice(start_point, self.position);
-      let span = Span(line, col, number.len() as uint32);
-
-      self.position = start_point;
-      self.line = line;
-      self.col = col;
-      match number.try_as<int64>() {
-        Some(i64) => return Ok(Token(TokenKind::IntLiteral(i64), span))
-        None => return Err(LexError::IntLiteralToBig(Token(TokenKind::Err(number), span)))
-      }
-    }
-
-    let token = self.source.slice(start_point, self.position);
-    let span = Span(line, col, token.len() as uint32);
+    let token = self.next_token();
     self.position = start_point;
     self.line = line;
     self.col = col;
-
-    return Err(LexError::TokenNotImplemented(Token(TokenKind::Err(token), span)));
+    return token;
   }
 
   /// Skip whitespaces and comments
@@ -192,6 +135,7 @@ pub class Lexer {
     if double is Some(kind) return Some(kind, 2 as uint32);
 
     let single = match self.current() {
+      '&' => TokenKind::BAnd,
       '[' => TokenKind::LBracket,
       ']' => TokenKind::RBracket,
       '{' => TokenKind::LBrace,

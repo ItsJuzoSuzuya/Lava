@@ -30,7 +30,7 @@ pub class Bucket<K, V> {
       self.entries.push(key, value);
   }
 
-  pub func get(&self, key: K) -> Option<&V> {
+  pub func get(&self, key: &K) -> Option<&V> {
     for entry in self.entries {
       if entry.0 == key 
         return &entry.1;
@@ -48,7 +48,7 @@ pub class HashMap<Key: Hash, Value> {
     self.buckets[index].put(key, value);
   }
 
-  pub func get(&self, key: Key) -> Option<&Value> {
+  pub func get(&self, key: &Key) -> Option<&Value> {
     let index = key.hash() % self.buckets.len();
     return self.buckets[index].get(key);
   }
@@ -60,9 +60,13 @@ impl Hash for String {
     let m: uint64 = 1e9 + 9;
     mut hash_value: uint64 = 0;
     mut p_pow: uint64 = 1;
-    for c in self.bytes {
-      hash_value = (hash_value + (c as uint32 + 1) * p_pow) % m;
+    // Only this string's own bytes: a slice shares its buffer with the
+    // string it came from, the rest of that buffer isn't part of it
+    mut i: uint64 = 0;
+    while i < self.len() {
+      hash_value = (hash_value + (self.char_at(i) as uint32 + 1) * p_pow) % m;
       p_pow = (p_pow * p) % m;
+      i += 1;
     }
     return hash_value;
   }

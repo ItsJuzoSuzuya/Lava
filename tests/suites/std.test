@@ -299,7 +299,7 @@ class Point {
 }
 extern func takes(point: Point);
 --- error
-'Class(Point)' can't be passed to a C function
+'Point' can't be passed to a C function
 
 === a C string returned becomes a String
 extern func getenv(name: String) -> String;
@@ -317,7 +317,7 @@ class Point {
 }
 extern func make() -> Point;
 --- error
-a C function can't return 'Class(Point)', only a number, String, extern type, Option of an extern type or nothing
+a C function can't return 'Point', only a number, String, extern type, Option of an extern type or nothing
 
 === extern types are C pointers passed through
 extern link "m";

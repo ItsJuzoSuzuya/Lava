@@ -45,7 +45,7 @@ print(a.name);
 first
 first
 
-=== a class holding only shareds is copied
+=== a class holding only shareds moves like any class, a clone shares them
 class Node {
   pub value: int32 = value;
   Constructor(value: int32);
@@ -56,10 +56,25 @@ class Pair {
   Constructor(left: Shared<Node>, right: Shared<Node>);
 }
 let pair = Pair(shared(Node(1)), shared(Node(2)));
-let copy = pair;
+let copy = pair.clone();
 print(copy.left.value + pair.right.value);
 --- output
 3
+
+=== a class holding only shareds is moved
+class Node {
+  pub value: int32 = value;
+  Constructor(value: int32);
+}
+class Pair {
+  pub left: Shared<Node> = left;
+  Constructor(left: Shared<Node>);
+}
+let pair = Pair(shared(Node(1)));
+let moved = pair;
+print(pair.left.value);
+--- error
+use of moved value 'pair'
 
 === shareds in a Vector and an Option
 import std::option::{Option};

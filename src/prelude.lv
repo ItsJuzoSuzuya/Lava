@@ -1,5 +1,5 @@
-// What the language itself needs: `String`, which string literals are, and
-// `panic`. Everything else is in the standard library, imported like
+// What the language itself needs: `String`, which string literals are, the
+// operator traits and `panic`. Everything else is in the standard library, imported like
 // `import std::option::{Option};`.
 //
 // It's built into the compiler. A program's own declaration with the same
@@ -119,6 +119,21 @@ pub class String {
     let c = self.bytes[0] as int32;
     return c >= 65 && c <= 90;
   }
+}
+
+// --- Operators ---
+
+// `a + b` for objects: it's `a.add(b)`. A type can have several impls, one per
+// type it adds, like a `Vector<T>` with another vector or with one element.
+// The impl whose `Rhs` fits `b` is called.
+pub trait Add<Rhs> {
+  func add(&self, other: Rhs) -> Self;
+}
+
+// `a += b` for objects: it's `a.add_assign(b)`, which changes `a` itself
+// instead of making a new value. Without an impl for `b` it's `a = a + b`.
+pub trait AddAssign<Rhs> {
+  func add_assign(mut &self, other: Rhs);
 }
 
 // --- Stopping ---

@@ -10,7 +10,7 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, Int
 
 use crate::codegen_ctx::{CodegenError, CodegenContext, function_symbol};
 use crate::runtime;
-use crate::sema::{CALL_VALUE, CLONE, GET, SLICE_LEN, compares_contents, without_refs};
+use crate::sema::{CALL_VALUE, CLONE, COPY, GET, SLICE_LEN, compares_contents, without_refs};
 use crate::span::Span;
 use crate::statement::{Stmt, bind_is_patterns, codegen_if, codegen_is, codegen_match};
 use crate::sym::{OwnedSlot, Symbol};
@@ -830,7 +830,7 @@ impl Expr {
                     let slice = borrowed_value(ctx, receiver, &slice_ty).into_struct_value();
                     return Some(Box::new(ctx.builder.build_extract_value(slice, 1, "len").unwrap()));
                 }
-                if mangled == CLONE {
+                if mangled == CLONE || mangled == COPY {
                     let receiver = receiver.as_ref().expect("clone has a receiver");
                     let original = borrowed_value(ctx, receiver, &self.ty);
                     return Some(Box::new(ctx.deep_clone(original, &self.ty)));
@@ -1140,7 +1140,11 @@ impl Codegen for Expr {
         let is_mark = ctx.pending_is.len();
         let mark = ctx.temporaries.len();
         let value = self.codegen_value(ctx);
-        ctx.drop_temporaries(mark);
+        // A reference may point into a temporary, like `v.get(0)` of a vector made
+        // right there. Those stay until the expression around it or the statement ends
+        if !matches!(self.ty, Type::Ref(_)) {
+            ctx.drop_temporaries(mark);
+        }
         if !keep_is {
             ctx.pending_is.truncate(is_mark);
         }
@@ -1428,7 +1432,12 @@ fn codegen_buffer_method<'ctx>(ctx: &mut CodegenContext<'ctx>, method: &str, rec
             ctx.build_bounds_check(header, index);
             let data = ctx.buffer_data(header);
             let slot = unsafe { ctx.builder.build_in_bounds_gep(element_ty, data, &[index], "element").unwrap() };
+            // An element of no bytes, like `()`, isn't stored anywhere. Reading or
+            // writing zero bytes would still count as an access in debug builds
+            let empty = ctx.machine.get_target_data().get_store_size(&element_ty) == 0;
             match value {
+                Some(_) if empty => None,
+                None if method == "take" && empty => Some(element_ty.const_zero()),
                 Some(value) => {
                     // The overwritten element is gone, so is the memory it owns
                     ctx.drop_in_place(slot, &element);
@@ -1805,7 +1814,8 @@ fn codegen_extern_call<'ctx>(
                 let slice = arg.codegen(ctx).unwrap().into_struct_value();
                 ctx.builder.build_extract_value(slice, 0, "elements").unwrap()
             }
-            _ if arg.ty.is_string() => {
+            // Also through a `&String`
+            _ if arg.ty.is_string() || matches!(&arg.ty, Type::Ref(inner) if inner.is_string()) => {
                 let string = borrowed_string(ctx, arg);
                 let c_string = ctx.c_string(string);
                 c_strings.push(c_string);

@@ -10,9 +10,13 @@ pub enum Type {
     length: uint32
   },
   Boolean,
+  Buffer => Shared<Type>
+  Char,
   Class => String,
   Error,
   Int => { bits: uint32, signed: bool },
+  Shared => Shared<Type>,
+  Ref => Shared<Type>
   Unchecked,
   Void,
 
@@ -44,6 +48,7 @@ pub enum Type {
         return format;
       }
       Type::Boolean => "%s"
+      Type::Char => "%c"
       Type::Int(64, true) => "%ld"
       Type::Int(64, false) => "%lu"
       Type::Int(_, signed) => signed ? "%d" : "%u"
@@ -54,12 +59,16 @@ pub enum Type {
   pub func to_llvm(&self, ctx: &CodegenContext) -> llvm::Type {
     match self {
       Type::Array(type, length) => ctx.context.array_type(type.to_llvm(ctx), length),
-      Type::Boolean => ctx.context.bool_type(),   // i1
-      Type::Class(name) => ctx.context.struct_by_name(name)
-      Type::Error => panic("No llvm type for 'Type::Error'")
-      Type::Int(bits, signed) => ctx.context.int_type(bits, signed),
-      Type::Unchecked => panic("internal error: an unchecked type reached codegen"),
-      Type::Void => ctx.context.void_type(),
+      Type::Boolean             => ctx.context.bool_type(),   // i1
+      Type::Buffer              => ctx.context.struct_type(&[ctx.context.ptr_type(AddressSpace::default()), ctx.context.int_type(64)])
+      Type::Char                => ctx.context.int_type(8),
+      Type::Class(name)         => ctx.context.struct_by_name(name)
+      Type::Error               => panic("No llvm type for 'Type::Error'")
+      Type::Int(bits, _)        => ctx.context.int_type(bits),
+      Type::Ref                 => ctx.context.ptr_type(AddressSpace::default()),
+      Type::Shared              => ctx.context.ptr_type(AddressSpace::default()),
+      Type::Unchecked           => panic("internal error: an unchecked type reached codegen"),
+      Type::Void                => ctx.context.void_type(),
     }
   }
 }
@@ -68,19 +77,23 @@ impl Print for Type {
   pub func to_string(&self) -> String {
     match self {
       Type::Array(type, length) => type.to_string() + "[" + length.to_string() + "]"
-      Type::Boolean => "bool"
-      Type::Class(name) => name
-      Type::Error => "Error"
-      Type::Int(bits, signed)  => signed ? "int" + bits.to_string() : "uint" + bits.to_string()
-      Type::Unchecked => "Unchecked"
-      Type::Void => "void"
+      Type::Boolean             => "bool"
+      Type::Buffer(inner)       => "Buffer<" + inner.to_string() + ">"
+      Type::Char                => "char"
+      Type::Class(name)         => name
+      Type::Error               => "Error"
+      Type::Int(bits, signed)   => signed ? "int" + bits.to_string() : "uint" + bits.to_string()
+      Type::Ref(inner)          => "&" + inner.to_string()
+      Type::Shared(inner)       =>  "Shared<" + inner.to_string() + ">"
+      Type::Unchecked           => "Unchecked"
+      Type::Void                => "void"
     }
   }
 }
 
 /// A type as written in the source, like `int32` in `let x: int32 = 5;`, with
 /// where it's written for errors about it.
-pub class TypeName {
+pub struct TypeName {
   pub type: Type;
   pub span: Span;
 }

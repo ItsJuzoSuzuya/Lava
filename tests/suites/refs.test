@@ -228,3 +228,27 @@ match decls.get("d") {
 }
 --- error
 can't move out of 'x.b'
+
+=== a reference into freed memory stops a debug build
+import std::vector::{Vector};
+mut v = Vector<int32>();
+v.push(1);
+let first = v.get(0);
+v.push(2);
+v.push(3);
+v.push(4);
+v.push(5);
+print(first);
+--- error
+heap-use-after-free
+
+=== a reference into a temporary lives until the statement ends
+import std::vector::{Vector};
+func make() -> Vector<String> {
+  return ["a", "b"];
+}
+print(make().get(1));
+print(make()[0] + make().get(1));
+--- output
+b
+ab

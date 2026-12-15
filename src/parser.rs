@@ -239,8 +239,8 @@ impl Parser {
                 span.clone(),
                 Visibility::Private
             )),
-            Token::Class => StmtKind::Declaration(Declaration::new(
-                self.parse_class_declaration(),
+            Token::Class | Token::Struct => StmtKind::Declaration(Declaration::new(
+                self.parse_class_declaration(matches!(cur, Token::Struct)),
                 span.clone(),
                 Visibility::Private
             )),
@@ -308,8 +308,8 @@ impl Parser {
                 span.clone(),
                 Visibility::Public
             )),
-            Token::Class => StmtKind::Declaration(Declaration::new(
-                self.parse_class_declaration(),
+            Token::Class | Token::Struct => StmtKind::Declaration(Declaration::new(
+                self.parse_class_declaration(matches!(decl, Token::Struct)),
                 span.clone(),
                 Visibility::Public
             )),
@@ -606,7 +606,7 @@ impl Parser {
             // is an expression that is the value if no `;` follows
             let starts_statement = matches!(token,
                 Token::Let | Token::Mut | Token::While | Token::For | Token::Return | Token::Break
-                | Token::Continue | Token::Func | Token::Class | Token::Enum | Token::Trait | Token::Impl
+                | Token::Continue | Token::Func | Token::Class | Token::Struct | Token::Enum | Token::Trait | Token::Impl
                 | Token::Pub | Token::Import);
             if starts_statement {
                 stmts.push(self.parse_statement().expect("a statement follows, the token was peeked"));
@@ -1432,12 +1432,13 @@ impl Parser {
         )
     }
 
-    /// Parses a class declaration `class Name { ... }`. `class` is already consumed.
+    /// Parses a class declaration `class Name { ... }`, or `struct Name { ... }`
+    /// with `is_struct`. The keyword is already consumed.
     ///
     /// # Panics
     ///
     /// Panics if the declaration contains a syntax error.
-    fn parse_class_declaration(&mut self) -> DeclarationKind {
+    fn parse_class_declaration(&mut self, is_struct: bool) -> DeclarationKind {
         // `String` is a keyword, its class is declared in the prelude
         let name_span = self.peek().1;
         let name = if matches!(self.peek().0, Token::StringTy) {
@@ -1453,7 +1454,7 @@ impl Parser {
         let (fields, methods) = self.parse_class_body(name.clone(), name_span);
         self.type_params = outer_type_params;
 
-        DeclarationKind::Class { name, type_params, fields, methods }
+        DeclarationKind::Class { name, type_params, fields, methods, is_struct }
     }
 
     /// Parses type parameters `<...>` if the next token is `<`, returns none otherwise.

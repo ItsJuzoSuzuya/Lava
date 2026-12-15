@@ -1286,3 +1286,38 @@ func fresh<T: Default>() -> T {
 let s = fresh<S>();
 --- error
 'S' doesn't implement trait 'Default'
+
+=== + and += call the Add and AddAssign impls of an own class
+class Vec2 {
+  pub x: int32;
+  pub y: int32;
+}
+impl Add<&Vec2> for Vec2 {
+  func add(&self, o: &Vec2) -> Vec2 {
+    return Vec2(self.x + o.x, self.y + o.y);
+  }
+}
+impl AddAssign<int32> for Vec2 {
+  func add_assign(mut &self, n: int32) {
+    self.x += n;
+    self.y += n;
+  }
+}
+mut a = Vec2(1, 2);
+let b = a + Vec2(10, 20) + a;
+a += 5;
+print(b.x);
+print(b.y);
+print(a.x);
+--- output
+12
+24
+6
+
+=== + on a class without an Add impl
+class P {
+  x: int32;
+}
+let a = P(1) + P(2);
+--- error
+'+' doesn't work on 'P', it needs an impl like `impl Add<&P> for P`

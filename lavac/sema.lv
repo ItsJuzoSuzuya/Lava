@@ -1,17 +1,12 @@
-import modules;
-import std::result::{Result};
 import std::vector::{Vector};
 import std::hashmap::{HashMap};
 import statement;
 import type;
-import codegen_ctx;
 import expression;
-import std::math::{exp};
 import operators;
 import span;
 import diagnostic;
 import std::option::{Option};
-import token;
 import declaration;
 
 pub class Sema {
@@ -21,10 +16,18 @@ pub class Sema {
   functions: HashMap<String, SemaFunction> = HashMap();
   classes: HashMap<String, SemaClass> = HashMap();
 
-  pub func declare(mut &self, ast: &Vector<Statement>) {
-    for stmt in ast {
-      if stmt.kind is StmtKind::Declaration(dec)
+  current_class: Option<String> = None;
+  init_params: Option<Vector<FuncArg>> = None;
+
+  pub func declare(mut &self, mut ast: &Vector<Statement>) {
+    ast.for_each((stmt) => {
+      if stmt.kind is StmtKind::Declaration(dec) 
         self.declare_decl(dec);
+    });
+
+    for stmt in ast {
+      if stmt.kind is StmtKind::Declaration(dec) 
+        self.check_decl_ty(dec.ty);
     }
   }
 
@@ -36,24 +39,31 @@ pub class Sema {
           return;
         }
         let ty = return_ty is Some(ty) ? ty.type : Type::Void;
-        self.functions.set(decl.name, SemaFunction(ty, args.map((_) => Type::Unchecked)))
+        self.functions.set(decl.name, SemaFunction(ty, args.map((a) => a.type.type), decl.vis))
       }
       DeclarationType::Class(fields, methods) => {
         if self.classes.get(decl.name) is Some {
           self.error(SemanticError::DeclarationExistsAlready("class", decl.name, decl.span));
           return;
         }
+        if methods.find((m) => m.name == decl.name) is None
+          self.functions.set(decl.name, SemaFunction(Type::Class(decl.name), fields.map((f) => f.type.type), decl.vis));
 
-        self.functions.set(decl.name, SemaFunction(Type::Class(decl.name), fields.map((f) => f.type.type)));
-
-        methods.for_each((m) => self.declare_decl(m));
         self.classes.set(decl.name, SemaClass(fields.clone()));
+        methods.for_each((m) => self.declare_decl(m));
+      }
+      DeclarationType::Construct(cls, args, _) => {
+        if self.functions.get(cls) is Some {
+          self.error(SemanticError::DeclarationExistsAlready("function", decl.name, decl.span));
+          return;
+        }
+        self.functions.set(decl.name, SemaFunction(Type::Class(cls), args.map((a) => a.type.type), decl.vis))
       }
     }
      
   }
 
-  pub func check(mut &self, ast: &Vector<Statement>) {
+  pub func check(mut &self, mut ast: &Vector<Statement>) {
     for stmt in ast {
       self.check_stmt(stmt);
     }
@@ -119,6 +129,15 @@ pub class Sema {
           self.error(SemanticError::IntUnfit(val.to_string(), ty, expr.span));
         expr.ty = ty;
       }
+      ExprKind::NewBuffer(inner) => {
+        self.check_expr(inner);
+      }
+      ExprKind::NewShared(inner) => {
+        self.check_expr(inner);
+        expr.ty = Type::Shared(shared(inner.ty));
+      }
+      ExprKind::StringLiteral => ()
+
       ExprKind::Identifier(name) => match self.variable(name) {
         Some(var) => expr.ty = var.ty,
         None => {
@@ -145,6 +164,13 @@ pub class Sema {
       ExprKind::UnaryExpr(op, inner) => {
         self.check_expr(inner, expected);
         match op {
+          UnaryOp::Bang => match inner.ty {
+            Type::Boolean | Type::Error => expr.ty = inner.ty,
+            _ => {
+              self.error(SemanticError::InvalidUnary(op, inner.ty, expr.span));
+              expr.ty = Type::Error
+            }
+          }
           UnaryOp::Negation => match inner.ty {
             Type::Int(_, true) | Type::Error => expr.ty = inner.ty
             _ => {
@@ -152,8 +178,8 @@ pub class Sema {
               expr.ty = Type::Error
             }
           }
-          UnaryOp::Bang => match inner.ty {
-            Type::Boolean | Type::Error => expr.ty = inner.ty,
+          UnaryOp::Ref => match inner.ty {
+            Type::Class => expr.ty = Type::Ref(shared(inner.ty))
             _ => {
               self.error(SemanticError::InvalidUnary(op, inner.ty, expr.span));
               expr.ty = Type::Error
@@ -164,7 +190,7 @@ pub class Sema {
       ExprKind::Error => expr.ty = Type::Error,
       ExprKind::If => self.check_if(expr),
       _ => {
-        self.error(SemanticError::NotImplementedYet("this expression", expr.span));
+        self.error(SemanticError::NotImplementedYet("this expression in sema", expr.span));
         expr.ty = Type::Error;
       }
     };
@@ -183,10 +209,6 @@ pub class Sema {
   func check_decl(mut &self, mut decl: &Declaration) {
     match decl.ty {
       DeclarationType::Function(args, body, return_ty) => {
-        args.for_each((a) => self.check_type(a.type));
-        if return_ty is Some(ty)
-          self.check_type(ty);
-
         let fn_ty = return_ty is Some(ty) ? ty.type : Type::Void;
 
         let outer = self.fn_ctx;
@@ -198,7 +220,7 @@ pub class Sema {
         if !self.block_returns(body) {
           if body.value is Some(value)
             self.check_as(value, fn_ty, "as the value of '" + decl.name + "'");
-          else if fn_ty != Type::Void 
+          else if fn_ty != Type::Void && self.current_class is Some(cur) && decl.name != cur
             self.error(SemanticError::MissingReturn(decl.name, fn_ty, decl.span));
         } else if body.value is Some(value) {
           self.check_expr(value);
@@ -207,15 +229,77 @@ pub class Sema {
         self.fn_ctx = outer;
       },
       DeclarationType::Class(fields, methods) => {
+        /// Get init params from Constructor parameters
+        mut init_params = Vector<FuncArg>();
+        if methods.find((m) => m.ty is DeclarationType::Construct) is Some(constructor) 
+          && constructor.ty is DeclarationType::Construct(_, params, _) {
+          // A field without a default gets the param with its name, so there has to be one.
+          // Without a `Constructor` every such field is a param anyway
+          for field in fields {
+            if field.default is None && params.find((p) => p.name == field.name) is None
+              self.error(SemanticError::FieldWithoutValue(field.name, field.type.span));
+          }
+          init_params = params.clone();
+        }
+
+        let outer = self.fn_ctx;
+        self.fn_ctx = FunctionCtx(Type::Void);
+        let self_var = SemaVariable(Type::Ref(shared(Type::Class(decl.name))), false);
+        self.scope().variables.set("self", self_var);
+        self.init_params = init_params;
         for field in fields {
-          self.check_type(field.type);
           if field.default is Some(val)
             self.check_as(val, field.type.type, "in field");
         }
+        self.init_params = None;
+        self.fn_ctx = outer;
 
+        let prev_class = self.current_class;
+        self.current_class = decl.name;
         for method in methods {
           self.check_decl(method);
         }
+        self.current_class = prev_class;
+      }
+      DeclarationType::Construct(cls, args, block) => {
+        let fn_ty = Type::Class(cls);
+
+        let outer = self.fn_ctx;
+        self.fn_ctx = FunctionCtx(fn_ty);
+        self.scope().variables.set("self", SemaVariable(Type::Ref(shared(fn_ty)), true));
+
+        args.for_each((a) => self.scope().variables.set(a.name, SemaVariable(a.type.type, false)));
+
+        self.check(block.stmts);
+        if block.value is Some(value)
+          self.check_expr(value);
+        self.fn_ctx = outer;
+      }
+    }
+  }
+
+  func check_decl_ty(mut &self, mut ty: &DeclarationType) {
+    match ty {
+      DeclarationType::Function(args, _, return_ty) => {
+        for arg in args {
+          self.check_type(arg.type);
+        }
+
+        if return_ty is Some(ty)
+          self.check_type(ty);
+        }
+      DeclarationType::Class(fields, methods) => {
+        for f in fields {
+          self.check_type(f.type);
+        }
+        for m in methods {
+          self.check_decl_ty(m.ty);
+        }
+      }
+      DeclarationType::Construct(_, args, _) => {
+        for arg in args {
+          self.check_type(arg.type);
+        } 
       }
     }
   }
@@ -223,9 +307,15 @@ pub class Sema {
   func check_call(mut &self, mut expr: &Expression is FunctionCall) {
     expr.kind bind ExprKind::FunctionCall(method, receiver, args);
 
+    mut owner = "";
     let method_fn = match receiver {
       Some(rec) => {
         self.check_expr(rec);
+        owner = match rec.ty {
+          Type::Ref(inner) => inner.to_string()
+          other => other.to_string()
+        };
+        
         match rec.ty {
           Type::Error => {
             expr.ty = Type::Error;
@@ -243,7 +333,7 @@ pub class Sema {
               return;
             }
           }
-          _ => rec.ty.to_string() + "::" + method
+          _ => owner + "::" + method
         }
       }
       None => method
@@ -252,6 +342,9 @@ pub class Sema {
     let skip: uint64 = receiver is Some ? 1 : 0;
     match self.functions.get(method_fn) {
       Some(function) => {
+        if self.current_class is Some(cls) && owner != cls && function.vis is Visibility::Private 
+          self.error(SemanticError::PrivateFunctionCall(method_fn, expr.span));
+
         if args.len() + skip != function.args.len() {
           self.error(SemanticError::WrongArgCount(method_fn, function.args.len() - skip, args.len(), expr.span));
           expr.ty = Type::Error;
@@ -275,11 +368,27 @@ pub class Sema {
 
   func check_access(mut &self, mut expr: &Expression is FieldAccess) {
     expr.kind bind ExprKind::FieldAccess(field, struct_ref);
+    if struct_ref.kind is ExprKind::Identifier(name) && name == "init" {
+      expr.ty = Type::Error;
+      match self.init_params {
+        Some(params) => match params.find((p) => p.name == field) {
+          Some(p) => expr.ty = p.type.type
+          None => self.error(SemanticError::UnknownInitParam(field, expr.span))
+        }
+        None => self.error(SemanticError::InitOutsideField(expr.span))
+      }
+      return;
+    }
+
     self.check_expr(struct_ref);
     // expr.ty gets set in the match if valid
     expr.ty = Type::Error;
-
-    match struct_ref.ty {
+    
+    let target = match struct_ref.ty {
+      Type::Ref(inner) => inner.get().clone()
+      ty => ty
+    };
+    match target {
       Type::Error => ()
       Type::Class(cls) => match self.classes.get(cls.to_string()) {
         Some(c) => match c.fields.find((f) => f.name == field) {
@@ -326,13 +435,15 @@ pub class Sema {
   // Whether every class `type` names exists. The ones that don't are reported at `span`
   func type_exists(mut &self, type: &Type, span: Span) -> bool {
     match type {
+      Type::Array(elem, _) => return self.type_exists(elem, span),
+      Type::Buffer(inner) => return self.type_exists(inner, span)
       Type::Class(name) => {
         if self.classes.get(name) is Some(_)
           return true;
         self.unknown_class(name, span);
         return false;
       }
-      Type::Array(elem, _) => return self.type_exists(elem, span),
+      Type::Ref(inner) => return self.type_exists(inner, span)
       _ => return true,
     }
   }
@@ -412,7 +523,7 @@ pub class Sema {
   }
 
   // Checks `expr`, which has to have the type `expected`, like the value of `let x: uint8 = ...`
-  func check_as(mut &self, expr: &Expression, expected: Type, context: String) {
+  func check_as(mut &self, mut expr: &Expression, expected: Type, context: String) {
     self.check_expr(expr, expected);
     if expected.conflicts(expr.ty)
       self.error(SemanticError::TypeMismatch(expr.ty, expected, context, expr.span));
@@ -422,7 +533,7 @@ pub class Sema {
     return self.fn_ctx.scopes.last();
   }
 
-  func variable(&self, name: String) -> Option<&SemaVariable> {
+  func variable(&self, name: &String) -> Option<&SemaVariable> {
     mut i = self.fn_ctx.scopes.len();
     while i > 0 {
       i -= 1;      
@@ -437,7 +548,7 @@ pub class Sema {
   }
 }
 
-pub class SemaVariable {
+pub struct SemaVariable {
   pub ty: Type;
   pub is_mut: bool;
 }
@@ -445,6 +556,7 @@ pub class SemaVariable {
 pub class SemaFunction {
   pub ret: Type;
   pub args: Vector<Type>;
+  pub vis: Visibility;
 }
 
 pub class SemaClass {

@@ -57,7 +57,8 @@ enum SemanticError {
     UnknownTrait { name: String, span: Span },
     UnknownType { name: String, span: Span },
     UnknownVariant { enum_name: String, variant: String, span: Span },
-    UseAfterMove { var: String, span: Span },
+    /// `moved_at` is where `var` was moved, if known.
+    UseAfterMove { var: String, span: Span, moved_at: Option<Span> },
     VariantNeedsPayload { variant: String, payload: Type, span: Span },
     VariantWithoutPayload { variant: String, span: Span },
     WrongArgCount { function: String, expected: usize, got: usize, span: Span },
@@ -76,6 +77,14 @@ impl SemanticError {
             SemanticError::TypeMismatch { lhs, rhs, .. } => Some((lhs.clone(), rhs.clone())),
             _ => None,
         };
+        // A `.clone()` right after the moved value, where its name or field name ends.
+        // Which element of an array moves isn't known, `[..]` gets none
+        let clone_after = match &self {
+            SemanticError::UseAfterMove { moved_at: Some(at), .. } => Some(at.clone()),
+            SemanticError::CannotMoveBorrowed { what, span } if !what.contains("[..]") => Some(span.clone()),
+            _ => None,
+        };
+        let fix = clone_after.map(|at| (Span { line: at.line, col: at.col + at.len, len: 0 }, ".clone()".to_string()));
         let (line, col, msg) = match self {
             SemanticError::AmbiguousMethod { method, class, traits, span } =>
                 (span.line, span.col, format!("method '{}' of '{}' is ambiguous, it comes from the traits '{}'", method, class, traits.join("', '"))),
@@ -179,6 +188,9 @@ impl SemanticError {
                 };
                 (span.line, span.col, format!("'{}' doesn't implement trait '{}'", crate::analysis::show_type(&ty), written))
             }
+            // A class behind a reference belongs to someone else, a copy has to be asked for
+            SemanticError::TypeMismatch { lhs: Type::Ref(inner), rhs, span, context } if *inner == rhs && matches!(rhs, Type::Class(_) | Type::Enum(_)) =>
+                (span.line, span.col, format!("type '&{}' does not match '{}' in {}, it's only borrowed, use '.clone()' for a copy", inner, rhs, context)),
             SemanticError::TypeMismatch { lhs, rhs, span, context } =>
                 (span.line, span.col, format!("type '{}' does not match '{}' in {}", lhs, rhs, context)),
             SemanticError::UnknownEnum { name, span } =>
@@ -193,8 +205,10 @@ impl SemanticError {
                 (span.line, span.col, format!("unknown trait '{}'", name)),
             SemanticError::UnknownType { name, span } =>
                 (span.line, span.col, format!("unknown type '{}'", name)),
-            SemanticError::UseAfterMove { var, span } =>
-                (span.line, span.col, format!("use of moved value '{}', it was moved somewhere else, use '{}.clone()' there to keep a copy", var, var)),
+            SemanticError::UseAfterMove { var, span, moved_at } => {
+                let place = moved_at.map(|at| format!("on line {}", at.line + 1)).unwrap_or_else(|| "somewhere else".to_string());
+                (span.line, span.col, format!("use of moved value '{}', it was moved {}, use '{}.clone()' there to keep a copy", var, place, var))
+            }
             SemanticError::VariantNeedsPayload { variant, payload, span } =>
                 (span.line, span.col, format!("'{}' carries a '{}', create it like {}(value)", variant, payload, variant)),
             SemanticError::VariantWithoutPayload { variant, span } =>
@@ -213,7 +227,7 @@ impl SemanticError {
                 }
             });
         }
-        diagnostic::throw(msg, Some(Span { line, col, len: 1 }), source)
+        diagnostic::throw_with_fix(msg, Some(Span { line, col, len: 1 }), source, fix)
     }
 }
 
@@ -340,6 +354,19 @@ pub struct Sema {
     /// Params, return type, visibility and the name of the module the function is declared in.
     functions: HashMap<String, (Vec<Param>, Type, Visibility, String)>,
     classes: HashMap<String, Vec<Field>>,
+    /// The classes declared with `struct`, also instances like `Pair<int32>`.
+    /// Their values are copied instead of moved, see [`Sema::moves`].
+    structs: HashSet<String>,
+    /// Where a struct in a variable, field or element is copied, by module.
+    /// The language server marks those of them in `marked_copies`, see
+    /// [`Sema::note_copy`] and [`Sema::take_copies`].
+    copies: HashMap<String, Vec<Span>>,
+    /// Module, line and column of the copies above that matter: those that can
+    /// be told apart from their original, because one of the two can change,
+    /// copied from a `mut` variable or into a `mut` variable, field or
+    /// parameter. And those that cost something, counting another user of
+    /// each `String` or `Shared` the struct holds.
+    marked_copies: HashSet<(String, usize, usize)>,
     enums: HashMap<String, Vec<(String, u32, Type)>>,
     /// The field names of the variants with named fields, by enum (or generic
     /// enum template) and variant, like `Binary` of `ExprKind`.
@@ -415,6 +442,9 @@ pub struct Sema {
     expected_type: Option<Type>,
     /// Variables in scope whose value got moved out, so they can't be used anymore.
     moved: HashSet<String>,
+    /// Where each variable or field like `t.span` was last moved, for the
+    /// quick fix of using it afterwards, see [`SemanticError::UseAfterMove`].
+    moved_at: HashMap<String, Span>,
     /// Names that only borrow their value, like `self` or a binding of a match
     /// on `self.kind`. Moving out of them is an error, a `.clone()` copies.
     borrowed: HashSet<String>,
@@ -439,6 +469,9 @@ pub struct Sema {
     next_lambda_by_ref: bool,
     /// Who owns the value the patterns being checked bind into, see [`Owner`].
     pattern_owner: Owner,
+    /// Hidden iterators of `for` loops, like `for$1`, going through a mutable
+    /// variable. Their loop variable may change the values, like a field of it could.
+    mutable_loops: HashSet<String>,
     /// Names bound by `value is pattern` expressions that are still in scope,
     /// the most recent last, with what they meant before.
     is_bindings: Vec<IsBinding>,
@@ -486,6 +519,10 @@ pub struct Sema {
     method_target: Option<Type>,
     /// Whether [`Sema::method_target`] picked the method, so its type argument was used up.
     method_target_used: Cell<bool>,
+    /// The mangled method an operator on objects picked for the call it became,
+    /// like `Vector<int32>_Add<int32>_add` for `v + 1`, see [`Sema::object_operator`].
+    /// The call takes it when it's checked.
+    operator_method: Option<String>,
     /// Names of the modules the current module imports, `fs` for
     /// `import std::fs;` and `llvm` for `import llvm;`. Their items are used
     /// like `fs::read` or `llvm::Module`.
@@ -568,7 +605,7 @@ impl Sema {
     /// Codegen defines the same functions in `CodegenContext::define_builtins`.
     pub fn new() -> Self {
         let mut sema = Self {
-            scope: HashMap::new(), functions: HashMap::new(), classes: HashMap::new(), enums: HashMap::new(), variant_fields: HashMap::new(), type_modules: HashMap::new(),
+            scope: HashMap::new(), functions: HashMap::new(), classes: HashMap::new(), structs: HashSet::new(), copies: HashMap::new(), marked_copies: HashSet::new(), enums: HashMap::new(), variant_fields: HashMap::new(), type_modules: HashMap::new(),
             traits: HashMap::new(), impls: HashMap::new(), current_class: None, current_trait: None,
             generic_traits: HashMap::new(), trait_substs: HashMap::new(), generic_impls: Vec::new(), applied_impls: HashSet::new(), buffer_types: Vec::new(), constructors: HashMap::new(),
             type_instance_decls: Vec::new(), lazy_methods: HashMap::new(), used_functions: HashMap::new(), used_methods: Vec::new(), lazy_instance: None,
@@ -576,11 +613,11 @@ impl Sema {
             opaque_returns: Vec::new(),
             generic_functions: HashMap::new(), generic_types: HashMap::new(), type_instances: HashMap::new(),
             pending_instances: Vec::new(), instances: Vec::new(), type_subst: HashMap::new(), expected_type: None,
-            moved: HashSet::new(), borrowed: HashSet::new(), binding_roots: HashMap::new(),
+            moved: HashSet::new(), moved_at: HashMap::new(), borrowed: HashSet::new(), binding_roots: HashMap::new(),
             globals: HashSet::new(), used_globals: RefCell::new(HashSet::new()), in_lambda: false, in_ref_lambda: false, next_lambda_by_ref: false,
-            pattern_owner: Owner::Temporary, is_bindings: Vec::new(), known: HashMap::new(), known_used: HashSet::new(), known_lost: HashSet::new(), keep_is_bindings: false, borrowing: false, field_object: false,
+            pattern_owner: Owner::Temporary, mutable_loops: HashSet::new(), is_bindings: Vec::new(), known: HashMap::new(), known_used: HashSet::new(), known_lost: HashSet::new(), keep_is_bindings: false, borrowing: false, field_object: false,
             source: Rc::from(""), module: String::new(), current_return_type: None, oversized_literals: HashMap::new(), loop_depth: 0,
-            externs: HashMap::new(), handles: HashSet::new(), handle_bases: HashMap::new(), method_target: None, method_target_used: Cell::new(false), imported_modules: Vec::new(), module_names: HashMap::new(), plain_names: HashMap::new(), ambiguous: HashMap::new(), aliases: HashMap::new(), imported_items: Vec::new(),
+            externs: HashMap::new(), handles: HashSet::new(), handle_bases: HashMap::new(), method_target: None, method_target_used: Cell::new(false), operator_method: None, imported_modules: Vec::new(), module_names: HashMap::new(), plain_names: HashMap::new(), ambiguous: HashMap::new(), aliases: HashMap::new(), imported_items: Vec::new(),
             errors: Vec::new(), used_unknown: Cell::new(false), probing: false, probe_targets: Vec::new(),
         };
         for builtin in runtime::builtins() {
@@ -781,7 +818,7 @@ impl Sema {
         // A value with a field moved out can't be used as a whole anymore
         let prefix = format!("{}.", name);
         if let Some(path) = self.moved.iter().find(|path| path.starts_with(&prefix)) {
-            SemanticError::UseAfterMove { var: path.clone(), span: span.clone() }.throw(&self.source);
+            SemanticError::UseAfterMove { var: path.clone(), span: span.clone(), moved_at: self.moved_at.get(path).cloned() }.throw(&self.source);
         }
         ty
     }
@@ -799,7 +836,7 @@ impl Sema {
             self.used_unknown.set(true);
         }
         if self.moved.contains(name) {
-            SemanticError::UseAfterMove { var: name.to_string(), span: span.clone() }.throw(&self.source);
+            SemanticError::UseAfterMove { var: name.to_string(), span: span.clone(), moved_at: self.moved_at.get(name).cloned() }.throw(&self.source);
         }
         // A local variable with the same name doesn't only borrow its value
         if self.globals.contains(name) && self.borrowed.contains(name) {
@@ -830,10 +867,65 @@ impl Sema {
         }
     }
 
-    /// Whether values of `ty` own heap memory, so using one as a value moves
-    /// it: a `String`, `Unique` or `Buffer`, a class with a field or an enum
-    /// with a payload that does, or an array of such values. Copies of them
-    /// are made explicitly with `.clone()`.
+    /// Notes that the place starting at `span` with the variable `name`, like
+    /// `self` of `self.span`, is used as a value of type `ty`. That copies it
+    /// if it's a struct or a String. Code sema writes itself, like a constructor made
+    /// from the fields, isn't in the source and isn't noted.
+    ///
+    /// `source_mutable` is whether the original can change afterwards, being
+    /// in a `mut` variable, see [`Sema::copies_into_mutable`] for the copy.
+    fn note_copy(&mut self, ty: &Type, span: &Span, name: &str, source_mutable: bool) {
+        let written = self.source.lines().nth(span.line)
+            .is_some_and(|line| line.chars().skip(span.col).take(name.chars().count()).eq(name.chars()));
+        // A String is copied like a struct holding one, counting another user of its bytes
+        let struct_like = ty.is_string() || matches!(ty, Type::Class(name) if self.structs.contains(name));
+        if written && struct_like {
+            let spans = self.copies.entry(self.module.clone()).or_default();
+            if !spans.iter().any(|s| s.line == span.line && s.col == span.col) {
+                spans.push(span.clone());
+            }
+            if source_mutable || ty.is_string() || self.has_shared(ty, 0) {
+                self.marked_copies.insert((self.module.clone(), span.line, span.col));
+            }
+        }
+    }
+
+    /// Whether the variable the place `expr` is in, like `p` of `&p.span`, is
+    /// `mut`, so what's there can change.
+    fn in_mutable(&self, expr: &Expr) -> bool {
+        let place = match &expr.kind {
+            ExprKind::Ref(inner) => inner.as_ref(),
+            _ => expr,
+        };
+        root_variable(place).is_some_and(|root| self.scope.get(root).is_some_and(|(_, mutable)| *mutable))
+    }
+
+    /// Notes that `value` goes into something that can change, like a `mut`
+    /// variable: if it's a copy, the copy can become different from the original.
+    fn copies_into_mutable(&mut self, value: &Expr) {
+        let (start, _) = place_start(value);
+        self.marked_copies.insert((self.module.clone(), start.line, start.col));
+    }
+
+    /// The copies of structs in `module` the language server marks, see
+    /// [`Sema::marked_copies`], and all of them. Any other copy behaves like
+    /// the original moved and costs as much.
+    pub fn take_copies(&mut self, module: &str) -> (Vec<Span>, Vec<Span>) {
+        let copies = self.copies.remove(module).unwrap_or_default();
+        let marked = copies.iter()
+            .filter(|span| self.marked_copies.contains(&(module.to_string(), span.line, span.col)))
+            .cloned()
+            .collect();
+        (marked, copies)
+    }
+
+    /// Whether using a value of `ty` as a value moves it: every class, also
+    /// one without heap memory, and a `Unique` or `Buffer`. An enum, tuple or
+    /// array moves if what it holds does. Copies of them are made explicitly
+    /// with `.clone()`.
+    ///
+    /// A `struct` is copied, so are a `String`, which never changes and whose
+    /// copies share its bytes, numbers, bools, chars, `&` and `Shared`.
     fn moves(&self, ty: &Type) -> bool {
         self.moves_within(ty, 0)
     }
@@ -846,8 +938,7 @@ impl Sema {
         }
         match ty {
             Type::Unique(_) | Type::Buffer(_) => true,
-            Type::Class(name) => self.classes.get(name)
-                .is_some_and(|fields| fields.iter().any(|f| self.moves_within(&f.ty, depth + 1))),
+            Type::Class(name) => !ty.is_string() && !self.structs.contains(name) && self.classes.contains_key(name),
             Type::Enum(name) => self.enums.get(name)
                 .is_some_and(|variants| variants.iter().any(|(_, _, payload)| self.moves_within(payload, depth + 1))),
             Type::Array(element, _) => self.moves_within(element, depth + 1),
@@ -861,6 +952,29 @@ impl Sema {
     /// copies it, which only counts one more user of each `Shared`.
     fn shares(&self, ty: &Type) -> bool {
         !self.moves(ty) && self.has_shared(ty, 0)
+    }
+
+    /// Whether a value of `ty` can point into another value: it is or holds a
+    /// reference or slice, or a function value, which may use variables in place.
+    fn holds_ref(&self, ty: &Type) -> bool {
+        self.holds_ref_within(ty, &mut HashSet::new())
+    }
+
+    /// [`Sema::holds_ref`], `seen` are the classes and enums already looked
+    /// into. A type holding itself, like an `Expr` holding a `Unique<Expr>`,
+    /// adds nothing the first look doesn't find.
+    fn holds_ref_within(&self, ty: &Type, seen: &mut HashSet<String>) -> bool {
+        match ty {
+            Type::Ref(_) | Type::Slice(_) | Type::Function { .. } | Type::Opaque(_) => true,
+            Type::Class(name) | Type::Enum(name) if !seen.insert(name.clone()) => false,
+            Type::Class(name) => self.classes.get(name)
+                .is_some_and(|fields| fields.iter().any(|f| self.holds_ref_within(&f.ty, seen))),
+            Type::Enum(name) => self.enums.get(name)
+                .is_some_and(|variants| variants.iter().any(|(_, _, payload)| self.holds_ref_within(payload, seen))),
+            Type::Array(inner, _) | Type::Unique(inner) | Type::Shared(inner) | Type::Buffer(inner) => self.holds_ref_within(inner, seen),
+            Type::Tuple(items) => items.iter().any(|item| self.holds_ref_within(item, seen)),
+            _ => false,
+        }
     }
 
     /// Whether `ty` is or holds a `Shared`, see [`Sema::shares`].
@@ -896,7 +1010,7 @@ impl Sema {
             type_args: vec![],
             params: vec![],
             receiver: Some(Box::new(place)),
-            mangled: Some(CLONE.to_string()),
+            mangled: Some(COPY.to_string()),
         }, span);
         expr.ty = ty.clone();
     }
@@ -1053,6 +1167,69 @@ impl Sema {
                 .is_some_and(|(template, args)| is_vector(template) && args.as_slice() == std::slice::from_ref(element)),
             _ => false,
         }
+    }
+
+    /// Makes `expr`, a `&T` where a `T` is expected, a copy of the value. What's
+    /// copied anyway, like a struct, a String or an enum holding only those, is
+    /// copied out of what the reference points to, which stays as it is. What
+    /// moves isn't: that would move it away from its owner, or clone it unseen,
+    /// the caller's type check reports it.
+    fn copy_out_of_ref(&mut self, expr: &mut Expr, target: &Type) {
+        if !matches!(&expr.ty, Type::Ref(inner) if **inner == *target) {
+            return;
+        }
+        let plain = target.is_number() || matches!(target, Type::Bool | Type::Char);
+        if !plain && self.copies_through(target) {
+            self.copy_through(expr, target);
+        } else {
+            read_through(expr);
+        }
+    }
+
+    /// Whether a `&T` of `ty` can be given where a `T` is taken, copying it:
+    /// anything that isn't moved, other than a reference, which stays one.
+    fn copies_through(&self, ty: &Type) -> bool {
+        !matches!(ty, Type::Ref(_) | Type::Slice(_)) && !self.moves(ty)
+    }
+
+    /// Copies the values of `blocks`, the arms of a match or branches of an if
+    /// giving `ty`, that are a `&` to it, after a later one made them all `ty`.
+    fn copy_branch_values<'a>(&mut self, blocks: impl Iterator<Item = &'a mut Block>, ty: &Type) {
+        for block in blocks {
+            if let Some(value) = &mut block.value {
+                self.copy_out_of_ref(value, ty);
+            }
+        }
+    }
+
+    /// Turns `expr`, a reference to a value of `ty` that's copied, like a struct
+    /// or a `String`, into a copy of it, like a `file: &Path` given where a
+    /// `Path` is taken.
+    fn copy_through(&mut self, expr: &mut Expr, ty: &Type) {
+        let (start, base) = place_start(expr);
+        let source_mutable = self.in_mutable(expr);
+        self.note_copy(ty, &start, &base, source_mutable);
+        let span = expr.span.clone();
+        let reference = std::mem::replace(expr, Expr::new(ExprKind::Boolean(false), span.clone()));
+        *expr = Expr::new(ExprKind::FunctionCall {
+            name: "clone".to_string(),
+            type_args: vec![],
+            params: vec![],
+            receiver: Some(Box::new(reference)),
+            mangled: Some(CLONE.to_string()),
+        }, span);
+        expr.ty = ty.clone();
+    }
+
+    /// Whether the returned `expr` is a variable of the function whose copied
+    /// value, like a struct, can be moved out instead of copied: `return` is
+    /// its last use. Values that move anyway don't need it. Variables that
+    /// only borrow, like `self`, globals or a lambda's captures, are copied.
+    fn returned_by_move(&self, expr: &Expr) -> bool {
+        let ExprKind::Identifier(name) = &expr.kind else { return false };
+        let Some((ty, _)) = self.scope.get(name) else { return false };
+        name != "self" && !self.globals.contains(name) && !self.borrowed.contains(name)
+            && !matches!(ty, Type::Ref(_) | Type::Slice(_)) && !self.moves(ty)
     }
 
     /// Checks `expr`, whose value is only read, like the operand of `print` or
@@ -2731,11 +2908,25 @@ impl Sema {
         match &decl.kind {
             DeclarationKind::Class { type_params, .. } | DeclarationKind::Enum { type_params, .. }
                 if !type_params.is_empty() => {}
-            DeclarationKind::Class { name, fields, methods, .. } => {
+            DeclarationKind::Class { name, fields, methods, is_struct, .. } => {
                 for f in fields {
                     self.check_type(&f.ty, &f.ty_span);
                 }
                 let declared = self.classes.get(name).cloned().unwrap_or_default();
+                // A struct is copied, so all it holds has to be copyable too
+                if *is_struct {
+                    for (field, written) in declared.iter().zip(fields) {
+                        if self.moves(&field.ty) {
+                            let (shown, ty) = (crate::analysis::written_name(name), crate::analysis::show_type(&field.ty));
+                            // `Pair` for an instance like `Pair<int32, Vector<int32>>`, that's what's declared
+                            let declared = shown.split('<').next().unwrap_or(&shown).to_string();
+                            diagnostic::throw(
+                                format!("'{}' is a struct, so it's copied, but its field '{}' is a '{}', which moves. Make '{}' a class",
+                                    shown, field.name, ty, declared),
+                                Some(written.ty_span.clone()), &self.source);
+                        }
+                    }
+                }
                 for (field, written) in declared.iter().zip(fields) {
                     if self.holds_by_value(&field.ty, name, &mut HashSet::new()) {
                         let shown = crate::analysis::written_name(name);
@@ -2813,8 +3004,11 @@ impl Sema {
             // Registered as templates already in `declare_type_names`
             DeclarationKind::Class { type_params, .. } | DeclarationKind::Enum { type_params, .. }
                 if !type_params.is_empty() => {}
-            DeclarationKind::Class { name, fields, methods, .. } => {
+            DeclarationKind::Class { name, fields, methods, is_struct, .. } => {
                 self.push_class(name.clone(), fields.clone());
+                if *is_struct {
+                    self.structs.insert(name.clone());
+                }
                 // Its constructors are collected while its methods are declared
                 self.constructors.remove(name.as_str());
                 let prev_class = self.current_class.take();
@@ -3579,6 +3773,7 @@ impl Sema {
                     span: Some(span),
                     source: source.to_string(),
                     file: None,
+                    fix: None,
                 });
             }
             return;
@@ -3783,6 +3978,10 @@ impl Sema {
                     self.current_return_type = Some(ret.clone());
                     ret
                 } else {
+                    // `return x` of a copied value moves it instead: nothing uses `x` afterwards
+                    if self.returned_by_move(expr) {
+                        self.borrowing = true;
+                    }
                     self.check_expr_expecting(expr, &cur);
                     // `()` where a `Result<(), E>` is returned becomes `Ok(())`
                     self.coerce(expr, &cur);
@@ -3801,8 +4000,29 @@ impl Sema {
             StmtKind::Declaration(decl) => self.check_decl(decl),
             StmtKind::Instantiation { name, typedef, value, mutable } => {
                 // The hidden iterator of a `for` loop, see `Parser::parse_for`
+                let mut mutable = *mutable;
                 if name.starts_with("for$") {
+                    let place = match &value.kind {
+                        ExprKind::Ref(inner) => inner.as_ref(),
+                        _ => &*value,
+                    };
+                    let through_mutable = root_variable(place)
+                        .is_some_and(|root| self.scope.get(root).is_some_and(|(_, mutable)| *mutable));
+                    if through_mutable {
+                        self.mutable_loops.insert(name.clone());
+                    } else {
+                        self.mutable_loops.remove(name.as_str());
+                    }
                     self.for_iterator(value);
+                }
+                // The loop variable `x = for$1$value`, mutable like what the loop goes through
+                if let ExprKind::Identifier(hidden) = &value.kind {
+                    if hidden.strip_suffix("$value").is_some_and(|iterator| self.mutable_loops.contains(iterator)) {
+                        mutable = true;
+                    }
+                }
+                if mutable {
+                    self.copies_into_mutable(value);
                 }
                 let declared = typedef.as_ref().map(|td| {
                     let ty = self.canonicalize_type(td, &stmt_span);
@@ -3840,7 +4060,7 @@ impl Sema {
                         Some(value.span.clone()), &self.source);
                 }
                 self.check_type(&ty, &stmt_span);
-                self.scope.insert(name.clone(), (ty.clone(), *mutable));
+                self.scope.insert(name.clone(), (ty.clone(), mutable));
                 self.forget_known_root(name);
                 // A new variable, even if an old one with the same name got moved or is a
                 // global the function only borrows
@@ -4011,6 +4231,9 @@ impl Sema {
         }
         self.moved = moved_after;
         self.known = known_after;
+        if let Some(ty) = result_ty.clone() {
+            self.copy_branch_values(arms.iter_mut().map(|arm| &mut arm.block), &ty);
+        }
 
         let Some((_, span)) = result else { return Type::Void };
         if !self.covers_every_case(scrutinee_ty, arms) {
@@ -4059,6 +4282,20 @@ impl Sema {
                     Some(value.span.clone()), &self.source);
             }
             (Some(value), Some(result_ty)) => match result_ty {
+                // A `T` after a `&T` of a value that's copied makes all of them `T`, the
+                // caller copies the earlier ones out, see `Sema::copy_branch_values`
+                Some(Type::Ref(inner)) if self.copies_through(inner) => {
+                    let ty = Type::Ref(inner.clone());
+                    self.check_expr_expecting(value, &ty);
+                    self.coerce(value, &ty);
+                    if value.ty == **inner {
+                        *result_ty = Some((**inner).clone());
+                    } else if value.ty != ty {
+                        let context = if what == "arm" { "match arm value" } else { "if branch value" };
+                        SemanticError::TypeMismatch { lhs: value.ty.clone(), rhs: ty, span: value.span.clone(), context }
+                            .throw(&self.source);
+                    }
+                }
                 Some(ty) => {
                     let ty = ty.clone();
                     let context = if what == "arm" { "match arm value" } else { "if branch value" };
@@ -4174,6 +4411,9 @@ impl Sema {
 
         if !as_value {
             return Type::Void;
+        }
+        if let Some(ty) = result_ty.clone() {
+            self.copy_branch_values(std::iter::once(then_block).chain(else_block.as_mut()), &ty);
         }
         match result_ty {
             Some(ty) if ty != Type::Void => ty,
@@ -4689,6 +4929,10 @@ impl Sema {
     }
 
     fn check_expr_inner(&mut self, expr: &mut Expr) -> Type {
+        // `a + b` on objects is a call of their `add`, checked like one
+        if self.object_operator(expr) {
+            return self.check_expr_inner(expr);
+        }
         let span = expr.span.clone();
         // Only meant for this expression, not for the ones nested in it
         let expected = self.expected_type.take();
@@ -4724,6 +4968,11 @@ impl Sema {
             // indexing is a method call like `get`, which gives a copy
             if !borrowing && matches!(expr.kind, ExprKind::Index { .. }) && self.moves(&ty) {
                 self.move_out_of(expr, &place_name(expr), &span);
+            }
+            if !borrowing {
+                let (start, base) = place_start(expr);
+                let source_mutable = self.in_mutable(expr);
+                self.note_copy(&ty, &start, &base, source_mutable);
             }
             expr.ty = ty.clone();
             if !borrowing {
@@ -4948,6 +5197,11 @@ impl Sema {
                 // Using a value that owns memory moves it out of the variable, unless it's only read
                 if !borrowing && self.moves(&ty) {
                     self.move_variable(&name.clone(), &span);
+                    self.moved_at.insert(name.clone(), span.clone());
+                }
+                if !borrowing {
+                    let source_mutable = self.scope.get(name).is_some_and(|(_, mutable)| *mutable);
+                    self.note_copy(&ty, &span, &name.clone(), source_mutable);
                 }
                 ty
             }
@@ -4972,7 +5226,7 @@ impl Sema {
                     let moved = self.moved.iter()
                         .find(|moved| **moved == path || (!field_object && moved.starts_with(&prefix)));
                     if let Some(moved) = moved {
-                        SemanticError::UseAfterMove { var: moved.clone(), span: span.clone() }.throw(&self.source);
+                        SemanticError::UseAfterMove { var: moved.clone(), span: span.clone(), moved_at: self.moved_at.get(moved).cloned() }.throw(&self.source);
                     }
                 }
 
@@ -5056,6 +5310,13 @@ impl Sema {
                 if !borrowing && self.moves(&field_ty) {
                     let what = format!("{}.{}", place_name(object), field_name);
                     self.move_out_of(object, &what, &span);
+                    self.moved_at.insert(what, span.clone());
+                }
+                if !borrowing {
+                    // Marked where the place starts, at `self` of `self.span`
+                    let (start, base) = place_start(object);
+                    let source_mutable = self.in_mutable(object);
+                    self.note_copy(&field_ty, &start, &base, source_mutable);
                 }
                 field_ty
             },
@@ -5064,6 +5325,8 @@ impl Sema {
                 if let Some(path) = place_path(lhs) {
                     self.forget_known(&path);
                 }
+                // What's assigned to can change again
+                self.copies_into_mutable(rhs);
                 if let ExprKind::Identifier(name) = &lhs.kind {
                     let (_, mutable) = self.scope.get(name).cloned()
                         .unwrap_or_else(|| SemanticError::UnknownIdentifier {
@@ -5420,6 +5683,9 @@ impl Sema {
                 Type::Enum(enum_name)
             }
             ExprKind::FunctionCall { name, type_args, params, receiver, mangled } => {
+                // An operator on objects already picked its method. Taken first, so
+                // the calls nested in this one don't see it
+                let operator_method = self.operator_method.take();
                 // `read` after `import std::fs::{read};` calls `fs::read`, unless this
                 // module declares a `read` itself
                 if receiver.is_none() {
@@ -5442,7 +5708,7 @@ impl Sema {
                         self.aliases.get(name.as_str()).cloned().unwrap_or_else(|| name.clone())
                     };
                     let free_function = is_function(self, &resolved);
-                    if free_function && !self.has_method(recv, name, &span) {
+                    if free_function && operator_method.is_none() && !self.has_method(recv, name, &span) {
                         let recv = receiver.take().unwrap();
                         params.insert(0, *recv);
                         *name = resolved;
@@ -5482,7 +5748,7 @@ impl Sema {
                 // A receiver that's a call itself is resolved in between, with its own target
                 let outer_target = std::mem::replace(&mut self.method_target, target);
                 let outer_used = self.method_target_used.replace(false);
-                let (mut m, recv_class) = self.resolve_call(name, receiver, &span);
+                let (mut m, recv_class) = self.resolve_call(name, receiver, operator_method, &span);
                 self.method_target = outer_target;
                 if self.method_target_used.replace(outer_used) {
                     type_args.clear();
@@ -5548,7 +5814,9 @@ impl Sema {
                         }
                     }
                 }
-                if params.len() > defs.len() && !variadic {
+                // `self` is the receiver, never one of the arguments
+                let takes = defs.iter().filter(|d| d.name != "self").count();
+                if params.len() > takes && !variadic {
                     SemanticError::TooManyArguments{ func_name: name.clone(), parent: module, span: span.clone() }
                         .throw(&self.source);
                 }
@@ -5633,6 +5901,10 @@ impl Sema {
                             arg.ty = def.ty.clone();
                         }
                         Some(arg) => {
+                            // A `mut` parameter is a variable the function can change
+                            if def.mutable && !matches!(def.ty, Type::Ref(_)) {
+                                self.copies_into_mutable(arg);
+                            }
                             if !args_checked {
                                 // A `&` parameter only borrows the argument, and so does C, which gets a
                                 // copy of a string. Every other parameter takes it
@@ -5653,9 +5925,14 @@ impl Sema {
                                     *arg = Expr { kind: ExprKind::SliceOf(Box::new(value)), span, ty: def.ty.clone() };
                                 }
                             }
-                            self.coerce(arg, &def.ty);
+                            // C gets its own copy of a string's text, read from a `&String` as it is
+                            let string_ref = is_extern && def.ty.is_string()
+                                && matches!(&arg.ty, Type::Ref(inner) if inner.is_string());
+                            if !string_ref {
+                                self.coerce(arg, &def.ty);
+                            }
                             let arg_ty = arg.ty.clone();
-                            let matches_ty = arg_ty == def.ty
+                            let matches_ty = string_ref || arg_ty == def.ty
                                 || matches!(&def.ty, Type::Ref(inner) if **inner == arg_ty);
                             if !matches_ty {
                                 SemanticError::TypeMismatch {
@@ -5680,8 +5957,30 @@ impl Sema {
                         None => {}
                     }
                 }
+                // A `mut &` parameter may change what it gets, like a method changing `self`:
+                // `set(&p)` or `set(p)` needs `p` to be mutable. A temporary has no variable,
+                // changing it is fine. C's out-parameters are checked above
+                if !is_extern {
+                    for (def, arg) in arg_defs.iter().zip(params.iter()) {
+                        if !(def.mutable && matches!(def.ty, Type::Ref(_))) {
+                            continue;
+                        }
+                        let place = match &arg.kind {
+                            ExprKind::Ref(inner) => inner.as_ref(),
+                            _ => arg,
+                        };
+                        if let Some(variable) = root_variable(place) {
+                            self.check_not_captured(variable, &arg.span);
+                            if self.scope.get(variable).is_some_and(|(_, mutable)| !mutable) {
+                                diagnostic::throw(
+                                    format!("'{}' changes its argument '{}', so '{}' has to be mutable", self.written_name(name), def.name, variable),
+                                    Some(arg.span.clone()), &self.source);
+                            }
+                        }
+                    }
+                }
                 // What a `mut &` parameter or a method changing `self` gets may have another variant afterwards
-                let changed = arg_defs.iter().zip(params.iter())
+                let changed =arg_defs.iter().zip(params.iter())
                     .filter(|(def, _)| def.mutable && matches!(def.ty, Type::Ref(_)))
                     .map(|(_, arg)| arg)
                     .chain(receiver.as_deref().filter(|_| defs.first().is_some_and(|p| p.name == "self" && p.mutable)));
@@ -5762,6 +6061,7 @@ impl Sema {
     ///
     /// Panics if an integer literal doesn't fit into `target`.
     fn coerce(&mut self, expr: &mut Expr, target: &Type) {
+        self.copy_out_of_ref(expr, target);
         // A `T` where a `Result<T, E>` is expected is its `Ok`, like `return 5;` in a
         // function giving a `Result<int32, String>`, and where an `Option<T>` is
         // expected its `Some`. An error is always written `Err(...)`
@@ -5814,9 +6114,6 @@ impl Sema {
                 (_, Type::Ref(wanted)) => (**wanted).clone(),
                 _ => target.clone(),
             };
-        }
-        if matches!(&expr.ty, Type::Ref(inner) if **inner == *target) {
-            read_through(expr);
         }
         // An `IntType` where its base `Type` is expected: the same pointer, only seen as the base
         let kind_of = |ty: &Type, target: &Type| match (ty, target) {
@@ -5913,12 +6210,13 @@ impl Sema {
     /// Resolves which function a call refers to.
     ///
     /// Returns the mangled name and, for method calls like `obj.method()`, the
-    /// [owner name](Type::owner_name) of the receiver's type.
+    /// [owner name](Type::owner_name) of the receiver's type. `picked` is the
+    /// method an operator on objects already chose, see [`Sema::object_operator`].
     ///
     /// # Panics
     ///
     /// Panics if the receiver is unknown or its type can't have methods.
-    fn resolve_call(&mut self, name: &str, receiver: &mut Option<Box<Expr>>, span: &Span) -> (String, Option<String>) {
+    fn resolve_call(&mut self, name: &str, receiver: &mut Option<Box<Expr>>, picked: Option<String>, span: &Span) -> (String, Option<String>) {
         let Some(receiver) = receiver else {
             // Without a receiver a call goes to a free function. A method of the
             // surrounding class has to be called as `self.f()` or `Class::f()`
@@ -5961,7 +6259,10 @@ impl Sema {
         }
 
         match recv_ty.owner_name() {
-            Some(owner) => (self.find_method(&owner, name, span), Some(owner)),
+            Some(owner) => match picked {
+                Some(method) => (method, Some(owner)),
+                None => (self.find_method(&owner, name, span), Some(owner)),
+            },
             None => SemanticError::InvalidReceiver {
                 recv_ty,
                 span: span.clone(),
@@ -5979,6 +6280,94 @@ impl Sema {
         let ty = self.check_receiver(&mut probe);
         self.moved = moved;
         ty
+    }
+
+    /// Turns `a + b`, with `a` an object, into the call `a.add(b)` of its impl
+    /// of `Add` whose `Rhs` fits `b`, and `a += b` into `a.add_assign(b)` if it
+    /// has an `AddAssign` for `b`. Without one, `a += b` stays `a = a + b`.
+    ///
+    /// Returns whether `expr` became the call. The method it picked waits in
+    /// [`Sema::operator_method`] for the call to be checked.
+    fn object_operator(&mut self, expr: &mut Expr) -> bool {
+        // `a + b + c` has the type of `a`, each `add` gives `Self`
+        fn first(expr: &Expr) -> &Expr {
+            match &expr.kind {
+                ExprKind::BinaryExpr { lhs, op: Token::Plus, .. } => first(lhs),
+                _ => expr,
+            }
+        }
+        let (object, arg, method, trait_name) = match &expr.kind {
+            ExprKind::BinaryExpr { lhs, op: Token::Plus, rhs } => (first(lhs), &**rhs, "add", "Add"),
+            // The parser makes `a += b` into `a = a + b`, both `a` at the same place
+            ExprKind::Assignment { lhs, rhs } => match &rhs.kind {
+                ExprKind::BinaryExpr { lhs: same, op: Token::Plus, rhs: arg } if same.span == lhs.span =>
+                    (&**lhs, &**arg, "add_assign", "AddAssign"),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        // Numbers and strings have their own `+`
+        if is_number_literal(object) || matches!(object.kind, ExprKind::StringLiteral(_)) {
+            return false;
+        }
+        let object_ty = peel(self.probe_type(object));
+        let Some(class) = object_ty.owner_name().filter(|_| !object_ty.is_string()) else { return false };
+        let arg_ty = peel(self.probe_type(arg));
+        // A number literal like `1` takes the type the method wants
+        let literal = is_number_literal(arg);
+
+        // `Add<int32>` or `std::x::Add<int32>`
+        let is_trait = |tr: &str| tr.split('<').next().and_then(|base| base.rsplit("::").next()) == Some(trait_name);
+        let candidates: Vec<(String, Type)> = self.impls.get(&class).into_iter().flatten()
+            .filter(|tr| is_trait(tr))
+            .map(|tr| format!("{}_{}_{}", class, tr, method))
+            .filter_map(|m| {
+                // The first parameter is `self`
+                let param = self.functions.get(&m)?.0.get(1)?.ty.clone();
+                Some((m, peel(param)))
+            })
+            .filter(|(_, param)| *param == arg_ty || (literal && param.is_number()))
+            .collect();
+        // An exact fit wins over a literal that would fit several numbers
+        let exact: Vec<&(String, Type)> = candidates.iter().filter(|(_, param)| *param == arg_ty).collect();
+        let picked = match (exact.as_slice(), candidates.as_slice()) {
+            ([(m, _)], _) | ([], [(m, _)]) => m.clone(),
+            // `a += b` without an `AddAssign` for `b` still is `a = a + b`
+            _ if method == "add_assign" => return false,
+            // Numbers, bools and chars have their own `+`, or say it doesn't work on them
+            _ if object_ty.is_number() || matches!(object_ty, Type::Bool | Type::Char) => return false,
+            ([], []) => {
+                let (object, arg) = (crate::analysis::show_type(&object_ty), crate::analysis::show_type(&arg_ty));
+                let has_add = self.impls.get(&class).into_iter().flatten().any(|tr| is_trait(tr));
+                let message = if has_add {
+                    format!("'{}' can't add a '{}', it needs an `impl Add<{}> for {}`", object, arg, arg, object)
+                } else {
+                    format!("'+' doesn't work on '{}', it needs an impl like `impl Add<&{}> for {}`", object, object, object)
+                };
+                diagnostic::throw(message, Some(expr.span.clone()), &self.source)
+            }
+            _ => return false,
+        };
+
+        let span = expr.span.clone();
+        let placeholder = || Box::new(Expr::new(ExprKind::Boolean(false), span.clone()));
+        let (receiver, arg) = match &mut expr.kind {
+            ExprKind::BinaryExpr { lhs, rhs, .. } => (std::mem::replace(lhs, placeholder()), std::mem::replace(rhs, placeholder())),
+            ExprKind::Assignment { lhs, rhs } => {
+                let ExprKind::BinaryExpr { rhs: arg, .. } = &mut rhs.kind else { unreachable!("checked above") };
+                (std::mem::replace(lhs, placeholder()), std::mem::replace(arg, placeholder()))
+            }
+            _ => unreachable!("checked above"),
+        };
+        expr.kind = ExprKind::FunctionCall {
+            name: method.to_string(),
+            type_args: vec![],
+            params: vec![*arg],
+            receiver: Some(receiver),
+            mangled: None,
+        };
+        self.operator_method = Some(picked);
+        true
     }
 
     /// Checks `object[index]`. Arrays are indexed directly, a `String` gives its
@@ -6902,6 +7291,12 @@ impl Sema {
                         let end = stmts.last().map(|stmt| stmt.span.clone()).unwrap_or_else(|| decl.span.clone());
                         self.check_given_back(&end);
                     }
+                    // The last use of a copied variable moves it, it's no copy there anymore
+                    let param_types: Vec<(String, Type)> = params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect();
+                    let moved = crate::liveness::move_last_uses(stmts, &param_types, &|ty| self.holds_ref(ty));
+                    if let Some(copies) = self.copies.get_mut(&self.module) {
+                        copies.retain(|copy| !moved.iter().any(|m| m.line == copy.line && m.col == copy.col));
+                    }
                 }
                 // A function giving a value has to give one on every way through it. A
                 // constructor gives its object by itself
@@ -7330,6 +7725,10 @@ fn argument_range(params: &[Param]) -> (usize, usize) {
 /// if it starts at a temporary value like the result of a call.
 /// The mangled name of the built-in `x.clone()`, which codegen recognizes.
 pub const CLONE: &str = "builtin.clone";
+/// The built-in clone sema puts around a copied place, like `s` in `take(s)`
+/// for a `String s`. The same as [`CLONE`] in codegen, but not written by the
+/// user, so the last use of a variable can leave it out, see [`crate::liveness`].
+pub const COPY: &str = "builtin.copy";
 
 /// The mangled name of the built-in `s.len()` of a slice `&[T]`.
 pub const SLICE_LEN: &str = "builtin.slice_len";
@@ -7399,6 +7798,18 @@ const MAX_TYPE_DEPTH: usize = 32;
 /// The variable a moved path like `p.left` belongs to, `p`.
 fn path_root(path: &str) -> &str {
     path.split(['.', '[']).next().unwrap_or(path)
+}
+
+/// Where the place `expr` starts and the variable there, `words` of
+/// `words[0].len`. Indexing may have become a call like `words.get(0)` already.
+/// The name is empty if the place doesn't start with a variable.
+fn place_start(expr: &Expr) -> (Span, String) {
+    match &expr.kind {
+        ExprKind::FieldAccess { object, .. } | ExprKind::Index { object, .. } => place_start(object),
+        ExprKind::FunctionCall { receiver: Some(receiver), .. } => place_start(receiver),
+        ExprKind::Identifier(name) => (expr.span.clone(), name.clone()),
+        _ => (expr.span.clone(), String::new()),
+    }
 }
 
 /// How the place `expr` is written, like `token.kind` or `words[..]`, for errors.

@@ -65,14 +65,15 @@ impl Print for BinaryOp {
 }
 
 pub enum UnaryOp {
-  Negation, Bang
+  Bang, Negation, Ref
 
   pub func from_token(kind: TokenKind) -> UnaryOp {
     match kind {
-      TokenKind::Minus => UnaryOp::Negation,
       TokenKind::Bang => UnaryOp::Bang,
+      TokenKind::Minus => UnaryOp::Negation,
+      TokenKind::BAnd => UnaryOp::Ref,
 
-      kind => panic("Provided token cant be used as an unary operator: " + kind.to_string())
+      kind => panic("Provided token cant be used in an unary operator: " + kind.to_string())
     }
   }
 }
@@ -80,8 +81,9 @@ pub enum UnaryOp {
 impl Print for UnaryOp {
   pub func to_string(&self) -> String {
     match self {
-      UnaryOp::Negation => "-"
       UnaryOp::Bang => "!"
+      UnaryOp::Negation => "-"
+      UnaryOp::Ref => "&"
     }
   }
 }

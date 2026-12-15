@@ -5,7 +5,6 @@ import codegen;
 import codegen_ctx;
 import llvm;
 import std::option::{Option};
-import std::math::{exp};
 import std::vector::{Vector};
 import declaration;
 
@@ -14,14 +13,8 @@ pub class Statement {
   pub span: Span;
 
   func codegen_function(&self, mut ctx: &CodegenContext, decl: &Declaration is Function) {
-    decl.ty bind DeclarationType::Function(args, body, return_ty);
-  
-    let ty = match return_ty {
-      Some(ty) => ty.type.to_llvm(ctx)
-      None => ctx.context.void_type()
-    };
-    let fn_ty = ty.as_fn_type(args.map((arg) => arg.type.type.to_llvm(ctx)), false);
-    let fun = ctx.module.add_function(decl.name, fn_ty, Linkage::External);
+    decl.ty bind DeclarationType::Function(args, body, _);
+    let (fun, _) = ctx.module.get_function(decl.name) ?? return;
 
     let outside = ctx.builder.get_insert_block();
     let bb = ctx.context.append_basic_block(fun, "entry");
@@ -37,6 +30,63 @@ pub class Statement {
     let value = body.codegen_body(ctx);
     if !ctx.builder.get_insert_block().has_terminator()
         ctx.builder.build_return(value);
+
+    ctx.pop_scope();
+    ctx.builder.position_at_end(outside);
+  }
+
+  func codegen_constructor(&self, mut ctx: &CodegenContext, decl: &Declaration is Construct, fields: &Vector<Field>) {
+    decl.ty bind DeclarationType::Construct(cls, args, body);
+    let (fun, _) = ctx.module.get_function(decl.name) ?? return;
+    // The constructor's return type is the class, `%String`
+    let struct_ty = type::Type::Class(cls).to_llvm(ctx);
+
+    let outside = ctx.builder.get_insert_block();
+    let bb = ctx.context.append_basic_block(fun, "entry");
+    ctx.builder.position_at_end(bb);
+    ctx.push_scope();
+
+    // 1. The empty struct, its address is `self`
+    let address = ctx.builder.build_alloca(struct_ty, "self");
+
+    // 2. Each parameter is a variable, for 'init.x' in the defaults and for the body
+    mut i: uint32 = 0;
+    for arg in args {
+      ctx.declare_variable(arg.name, LLVMGetParam(fun, i), arg.type.type.to_llvm(ctx), false);
+      i += 1;
+    }
+
+    // 3. `self` is a `&String`: a variable holding the address
+    ctx.declare_variable("self", address, ctx.context.ptr_type(AddressSpace::default()), true);
+
+    // 4. A field without a default gets the parameter with its name
+    i = 0;
+    for field in fields {
+      if field.default is None {
+        let value = ctx.load_variable(field.name) ?? return;
+        ctx.builder.build_store(value, ctx.builder.build_struct_gep(struct_ty, address, i));
+      }
+      i += 1;
+    }
+
+    // 5. Then the defaults from top to bottom, they can read the fields set before though `self`
+    i = 0;
+    for field in fields {
+      if field.default is Some(default) {
+        let value = default.codegen(ctx) ?? return;
+        ctx.builder.build_store(value, ctx.builder.build_struct_gep(struct_ty, address, i));
+      }
+      i += 1;
+    }
+
+    // 6. The user's code
+    body.codegen_body(ctx);
+
+    // 7. `return self`, unless the body already ended the block
+    if !ctx.builder.get_insert_block().has_terminator() {
+      let value = ctx.builder.build_load(struct_ty, address, "constructed");
+      ctx.builder.build_return(Some(value));
+    }
 
     ctx.pop_scope();
     ctx.builder.position_at_end(outside);
@@ -57,36 +107,40 @@ impl Codegen for Statement {
           DeclarationType::Class(fields, methods) => {
             ctx.context.create_struct(decl.name, fields.map((f) => f.type.type.to_llvm(ctx)));
             ctx.class_fields.set(decl.name, fields.map((f) => f.name));
-            let fun = ctx.module.add_function(decl.name, type::Type::Class(decl.name).to_llvm(ctx).as_fn_type(fields.map((f) => f.type.type.to_llvm(ctx)), false), Linkage::External);
+            if methods.find((m) => m.ty is DeclarationType::Construct) is None {
+              let fun = ctx.module.add_function(decl.name, type::Type::Class(decl.name).to_llvm(ctx).as_fn_type(fields.map((f) => f.type.type.to_llvm(ctx)), false), Linkage::External);
 
-            let outside = ctx.builder.get_insert_block();
-            let bb = ctx.context.append_basic_block(fun, "entry");
-            ctx.builder.position_at_end(bb);
-            ctx.push_scope();
-    
-            mut i: uint32 = 0;
-            for field in fields {
-              ctx.declare_variable(field.name, LLVMGetParam(fun, i), field.type.type.to_llvm(ctx), false);
-              i += 1;
-            }
+              let outside = ctx.builder.get_insert_block();
+              let bb = ctx.context.append_basic_block(fun, "entry");
+              ctx.builder.position_at_end(bb);
+              ctx.push_scope();
+      
+              mut i: uint32 = 0;
+              for field in fields {
+                ctx.declare_variable(field.name, LLVMGetParam(fun, i), field.type.type.to_llvm(ctx), false);
+                i += 1;
+              }
 
-            let struct = ctx.context.struct_by_name(decl.name);
-            mut undef = ctx.create_struct(struct);
-            i = 0;
-            for _ in fields {
-              undef = ctx.builder.build_insertvalue(undef, LLVMGetParam(fun, i), i);
-              i += 1;
+              let cls = ctx.context.struct_by_name(decl.name);
+              mut undef = ctx.build_struct(cls);
+              i = 0;
+              for _ in fields {
+                undef = ctx.builder.build_insertvalue(undef, LLVMGetParam(fun, i), i);
+                i += 1;
+              }
+              ctx.builder.build_return(undef);
+              ctx.pop_scope();
+              ctx.builder.position_at_end(outside);
             }
-            ctx.builder.build_return(undef);
-            ctx.pop_scope();
-            ctx.builder.position_at_end(outside);
              
             for method in methods {
               if method.ty is DeclarationType::Function
                 self.codegen_function(ctx, method);
+              if method.ty is DeclarationType::Construct
+                self.codegen_constructor(ctx, method, fields);
             }
-
           }
+          DeclarationType::Construct => ()
         }
       }
       StmtKind::Instantiation(name, _, expr, is_mut) => {

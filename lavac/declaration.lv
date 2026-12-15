@@ -2,13 +2,39 @@ import std::vector::{Vector};
 import type;
 import expression;
 import std::option::{Option};
-import statement;
 import span;
+import codegen;
+import codegen_ctx;
+import llvm;
 
 pub class Declaration {
   pub ty: DeclarationType;
   pub name: String;
   pub span: Span;
+  pub vis: Visibility;
+}
+
+impl Codegen for Declaration {
+  pub func codegen(&self, mut ctx: &CodegenContext) -> Option<Value> {
+    match self.ty {
+      DeclarationType::Function(params, _, return_ty) => {
+        let ps = params.map((p) => p.type.type.to_llvm(ctx));
+        let fn_ty = return_ty is Some(ty) ? ty.type.to_llvm(ctx).as_fn_type(ps, false) : type::Type::Void.to_llvm(ctx).as_fn_type(ps, false);
+        return ctx.module.add_function(self.name, fn_ty, Linkage::External);
+      },
+      DeclarationType::Class(fields, methods) => {
+        let fs = fields.map((f) => f.type.type.to_llvm(ctx));
+        ctx.context.create_struct(self.name, fs);
+        methods.for_each((m) => m.codegen(ctx));
+        return None;
+      }
+      DeclarationType::Construct(cls, params, _) => {
+        let ps = params.map((p) => p.type.type.to_llvm(ctx));
+        let fn_ty = type::Type::Class(cls).to_llvm(ctx).as_fn_type(ps, false);
+        return ctx.module.add_function(self.name, fn_ty, Linkage::External);
+      }
+    }
+  }
 }
 
 pub enum DeclarationType {
@@ -21,9 +47,14 @@ pub enum DeclarationType {
     fields: Vector<Field>,
     methods: Vector<Declaration>
   }
+  Construct => {
+    cls: String,
+    args: Vector<FuncArg>,
+    block: Block 
+  }
 }
 
-pub class FuncArg {
+pub struct FuncArg {
   pub name: String;
   pub type: TypeName;
 }
@@ -32,6 +63,10 @@ pub class Field {
   pub name: String;
   pub type: TypeName;
   pub default: Option<Expression>;
+}
+
+pub enum Visibility {
+    Public, Private, Protected
 }
 
 

@@ -212,6 +212,7 @@ impl ModuleGraph {
             span: Some(import.span.clone()),
             source: importer.to_string(),
             file: Some(importer_path.to_path_buf()),
+            fix: None,
         });
     }
 
@@ -308,7 +309,7 @@ pub fn top_level_names(source: &str) -> Vec<String> {
             Token::EOF => break,
             Token::LBrace => depth += 1,
             Token::RBrace => depth = depth.saturating_sub(1),
-            Token::Func | Token::Class | Token::Enum | Token::Trait if depth == 0 => declaring = true,
+            Token::Func | Token::Class | Token::Struct | Token::Enum | Token::Trait if depth == 0 => declaring = true,
             Token::Identifier(name) if declaring => {
                 names.push(name);
                 declaring = false;

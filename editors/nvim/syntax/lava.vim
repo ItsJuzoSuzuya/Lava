@@ -4,7 +4,7 @@ if exists("b:current_syntax")
   finish
 endif
 
-syn keyword lavaKeyword     func class enum trait impl Constructor pub import as for extern
+syn keyword lavaKeyword     func class struct enum trait impl Constructor pub import as for extern
 syn keyword lavaStorage     let mut
 syn keyword lavaConditional if else match
 syn keyword lavaRepeat      while

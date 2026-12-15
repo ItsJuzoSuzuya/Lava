@@ -74,10 +74,9 @@ impl Display for Type {
             Type::Float { bits }        => write!(f, "float{}", bits),
             Type::Int { bits, signed }  => write!(f, "{}int{}", if *signed { "" } else { "u" }, bits),
 
-            Type::Object(name)  => write!(f, "Object({})", name),
-            Type::Enum(name)    => write!(f, "Enum({})", name),
+            // As they're written, errors show them
             _ if self.is_string() => write!(f, "String"),
-            Type::Class(name)   => write!(f, "Class({})", name),
+            Type::Object(name) | Type::Enum(name) | Type::Class(name) => write!(f, "{}", name),
             Type::Param(name)   => write!(f, "{}", name),
             Type::Generic { name, args } => {
                 let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();

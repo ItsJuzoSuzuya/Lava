@@ -310,3 +310,51 @@ func change(mut n: &int32) {
 }
 --- error
 type 'int32' does not match 'bool' in assignment
+
+=== mut & parameter needs a mutable variable
+func change(mut n: &int32) {
+  n = 2;
+}
+let x: int32 = 1;
+change(&x);
+--- error
+'change' changes its argument 'n', so 'x' has to be mutable
+
+=== mut & parameter can't get a parameter without mut
+func change(mut n: &int32) {
+  n = 2;
+}
+func pass(n: &int32) {
+  change(n);
+}
+mut x: int32 = 1;
+pass(&x);
+--- error
+'change' changes its argument 'n', so 'n' has to be mutable
+
+=== mut & parameter passes its value on
+func change(mut n: &int32) {
+  n = 2;
+}
+func pass(mut n: &int32) {
+  change(n);
+}
+mut x: int32 = 1;
+pass(&x);
+print(x);
+--- output
+2
+
+=== for loop variable is mutable like what it goes through
+import std::vector::{Vector};
+func change(mut n: &int32) {
+  n = 7;
+}
+mut v = Vector<int32>();
+v.push(1);
+for n in v {
+  change(n);
+}
+print(v[0]);
+--- output
+7

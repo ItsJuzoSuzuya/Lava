@@ -1,19 +1,16 @@
 import std::vector::{Vector};
-import span;
 import std::path::{Path};
 import std::option::{Option};
 import std::string;
 import std::hashmap;
 import std::hashmap::{HashMap};
-import lexer;
-import program;
 import parser;
 import std::fs;
 import diagnostic;
 
 /// A module imported by another one, like `import math;` or
 /// `import std::fs::{read};` at `span`.
-pub class Import {
+pub struct Import {
   /// Name of the imported module, `math` or `std::fs`.
   pub name: String;
 }
@@ -52,9 +49,17 @@ pub class ModuleGraph {
 
   Constructor(root_path: Path) {
     mut module_errors = Vector<ParseError>();
+    //let prelude_path = Path("lavac/prelude.lv");
+    //let prelude = match fs::read(prelude_path) {
+    //  Ok(txt) => txt
+    //  Err(err) => panic("couldn't read prelude: " + err)
+    //};
+    //self.modules.push(Module(Vector(), prelude_path, prelude));
+    //self.sources.set(prelude_path, prelude);
+
     let source = match fs::read(root_path) {
       Ok(txt) => txt
-      Err(err) => panic("couldnt read root path: " + err)
+      Err(err) => panic("couldn't read " + root_path.to_string() +": " + err)
     };
     let imports = Parser::from_source(source, &module_errors).parse_imports();
     self.modules.push(Module(imports, root_path, source));

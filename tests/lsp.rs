@@ -258,6 +258,35 @@ fn hover_shows_types_and_signatures() {
 }
 
 #[test]
+fn hover_shows_doc_comments() {
+    let (mut client, dir, main, _) = started("docs");
+
+    // Two lines more above `add`, one more above `double`, so the calls move down by 3
+    let documented = MAIN
+        .replace("func add(", "/// Adds two numbers.\n/// Both are int32.\nfunc add(")
+        .replace("  pub func double(", "  // Not a doc comment\n  pub func double(");
+    client.change(&main, 2, &documented);
+    client.diagnostics(&main);
+    let hover = |client: &mut Client, line, character| {
+        let result = client.result("textDocument/hover", at(&main, line, character));
+        result["contents"]["value"].as_str().unwrap_or("").to_string()
+    };
+    let add = hover(&mut client, 20, 7);
+    assert!(add.contains("func add(a: int32, b: int32) -> int32\n```\n\nAdds two numbers.\nBoth are int32."), "{}", add);
+    // A plain `//` comment isn't shown
+    let double = hover(&mut client, 22, 9);
+    assert!(double.contains("pub func Point.double(&self) -> int32") && !double.contains("Not a doc"), "{}", double);
+
+    // Completion shows it too, above the module
+    client.change(&main, 3, &format!("{}a", documented));
+    let items = client.result("textDocument/completion", at(&main, 24, 1));
+    let add = items.as_array().unwrap().iter().find(|i| i["label"] == "add").expect("add is offered");
+    assert_eq!(add["documentation"]["value"], "Adds two numbers.\nBoth are int32.\n\n*in module `main`*");
+
+    stop(client, dir);
+}
+
+#[test]
 fn go_to_definition_across_files() {
     let (mut client, dir, main, vector) = started("definition");
 
@@ -663,6 +692,104 @@ fn enum_variants_show_their_value_names() {
     let items = client.result("textDocument/completion", at(&main, 9, 15));
     let circle = items.as_array().unwrap().iter().find(|i| i["label"] == "Circle").expect("Circle is completed");
     assert_eq!(circle["detail"], "Shape::Circle => { radius: int32 }");
+
+    stop(client, dir);
+}
+
+#[test]
+fn copies_of_structs_are_marked() {
+    let (mut client, dir, main, _) = started("copy_hints");
+    let source = "struct Span {\n  pub line: int32;\n}\nclass Token {\n  pub span: Span;\n}\n\
+        mut t = Token(Span(1));\nlet s = t.span;\nmut u = s;\nlet v = s;\nlet n = s.line;\nlet moved = t;\nprint(u.line + v.line + n + moved.span.line);\n";
+    client.change(&main, 2, source);
+    let hints = |client: &mut Client| -> Vec<(u64, u64)> {
+        let result = client.result("textDocument/inlayHint", json!({
+            "textDocument": { "uri": main },
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 100, "character": 0 } },
+        }));
+        result.as_array().unwrap().iter().map(|h| {
+            assert_eq!(h["label"], "copy");
+            (h["position"]["line"].as_u64().unwrap(), h["position"]["character"].as_u64().unwrap())
+        }).collect()
+    };
+
+    // Marked are copies that can become different from their original: `t.span` out of
+    // the `mut` variable `t`, and `s` into the `mut` variable `u`. `let v = s` isn't, neither
+    // can change. An int32 and the class `t` aren't marked
+    assert_eq!(hints(&mut client), vec![(7, 8), (8, 8)]);
+
+    // An error further down keeps the hints of the lines that didn't change
+    client.change(&main, 3, &source.replace("print(u.line", "print(u.nope"));
+    assert_eq!(hints(&mut client), vec![(7, 8), (8, 8)]);
+
+    // In a function, the last use of a variable moves it instead, only the earlier use copies.
+    // A `mut` parameter can change what it gets
+    let in_function = "struct Span {\n  pub line: int32;\n}\nfunc bump(mut s: Span) -> int32 {\n  s.line += 1;\n  return s.line;\n}\n\
+        func main() {\n  let s = Span(1);\n  bump(s);\n  bump(s);\n}\n";
+    client.change(&main, 4, in_function);
+    assert_eq!(hints(&mut client), vec![(9, 7)]);
+
+    // The last use of a variable assigned to still copies, but nothing can tell
+    let assigned = "struct Span {\n  pub line: int32;\n}\nfunc show(s: Span) {\n  print(s.line);\n}\n\
+        func main() {\n  mut s = Span(1);\n  show(s);\n  s.line = 2;\n  show(s);\n}\n";
+    client.change(&main, 5, assigned);
+    assert_eq!(hints(&mut client), vec![(8, 7)]);
+
+    // Also into a type holding itself, which holds no reference however deep it goes
+    let recursive = "struct Span {\n  pub line: int32;\n}\nenum Kind {\n  Leaf,\n  Node => Unique<Kind>,\n}\nclass Stmt {\n  pub kind: Kind;\n  pub span: Span;\n}\n\
+        func main() {\n  mut s = Span(1);\n  let a = Stmt(Kind::Leaf, s);\n  let b = Stmt(Kind::Leaf, s);\n}\n";
+    client.change(&main, 6, recursive);
+    assert_eq!(hints(&mut client), vec![(13, 27)]);
+
+    // A copy that counts another user of a String costs something, one of plain numbers doesn't
+    let costly = "struct P {\n  pub x: int32;\n}\nstruct Named {\n  pub name: String;\n}\nfunc main() {\n\
+        let a = P(1);\n  let b = a;\n  let n = Named(\"n\");\n  let m = n;\n  print(a.x + b.x);\n  print(n.name + m.name);\n}\n";
+    client.change(&main, 7, costly);
+    assert_eq!(hints(&mut client), vec![(10, 10)]);
+
+    // Hovering a struct variable says what a use does, and on a use what this one does:
+    // `let b = a` copies `a`, which is used again, `a.x` only reads it
+    let hover = |client: &mut Client, line: u64, character: u64| -> String {
+        let result = client.result("textDocument/hover", json!({
+            "textDocument": { "uri": main }, "position": { "line": line, "character": character },
+        }));
+        result["contents"]["value"].as_str().unwrap().to_string()
+    };
+    let declared = hover(&mut client, 7, 4);
+    assert!(declared.contains("*`P` is a struct: copied where it's used again later, moved at its last use*"), "{}", declared);
+    assert!(!declared.contains("copied here**"), "{}", declared);
+    assert!(hover(&mut client, 8, 10).contains("**copied here**"));
+    assert!(hover(&mut client, 11, 8).contains("**not copied here**"));
+
+    stop(client, dir);
+}
+
+#[test]
+fn moved_values_get_a_clone_fix() {
+    let (mut client, dir, main, _) = started("clone_fix");
+    let actions_on = |client: &mut Client, line: u64| client.result("textDocument/codeAction", json!({
+        "textDocument": { "uri": main },
+        "range": { "start": { "line": line, "character": 0 }, "end": { "line": line, "character": 0 } },
+        "context": { "diagnostics": [] },
+    }));
+    let clone_edit = |actions: &Value| -> (String, Value) {
+        let action = actions.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().contains(".clone()"))
+            .unwrap_or_else(|| panic!("no .clone() fix in {}", actions));
+        (action["title"].as_str().unwrap().to_string(), action["edit"]["changes"][&main][0].clone())
+    };
+
+    // Used after it moved: the fix goes where it moved
+    client.change(&main, 2, "import std::vector::{Vector};\nfunc take(v: Vector<int32>) {}\nlet v = Vector<int32>();\ntake(v);\nprint(v.len());\n");
+    let (title, edit) = clone_edit(&actions_on(&mut client, 4));
+    assert_eq!(title, "Add `.clone()` on line 4");
+    assert_eq!(edit["newText"], ".clone()");
+    assert_eq!(edit["range"]["start"], json!({ "line": 3, "character": 6 }));
+
+    // Moved out of a borrowed `self`: the fix goes right there
+    client.change(&main, 3, "import std::vector::{Vector};\nclass Bag {\n  items: Vector<int32>;\n\n  pub func all(&self) -> Vector<int32> {\n    return self.items;\n  }\n}\nprint(Bag(Vector<int32>()).all().len());\n");
+    let (title, edit) = clone_edit(&actions_on(&mut client, 5));
+    assert_eq!(title, "Add `.clone()`");
+    assert_eq!(edit["range"]["start"], json!({ "line": 5, "character": 21 }));
 
     stop(client, dir);
 }

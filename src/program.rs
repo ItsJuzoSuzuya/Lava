@@ -20,6 +20,12 @@ pub struct CheckedModule {
     /// Whether checking finished. If not, the statements are only checked up
     /// to the error.
     pub checked: bool,
+    /// Where a struct in a variable, field or element is copied in a way that
+    /// matters, which the language server marks.
+    pub copies: Vec<crate::span::Span>,
+    /// Where a struct in a variable, field or element is copied at all, which
+    /// hovering over it tells.
+    pub every_copy: Vec<crate::span::Span>,
 }
 
 /// Parses and checks every module of `graph`.
@@ -150,6 +156,7 @@ pub fn check_modules_cached(graph: &ModuleGraph, cache: &mut ParseCache) -> (Vec
             }
         }
         let checked = checked[done.len()];
+        let (copies, every_copy) = sema.take_copies(&module.name);
         done.push(CheckedModule {
             name: module.name.clone(),
             path: module.path.clone(),
@@ -157,6 +164,8 @@ pub fn check_modules_cached(graph: &ModuleGraph, cache: &mut ParseCache) -> (Vec
             stmts,
             own_stmts,
             checked,
+            copies,
+            every_copy,
         });
         for error in module_errors {
             let error = locate(error, &module.path, graph);

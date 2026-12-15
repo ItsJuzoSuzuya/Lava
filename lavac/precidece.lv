@@ -30,7 +30,7 @@ pub enum Precidence {
       Precidence::Comparision => [TokenKind::Gt, TokenKind::GtEq, TokenKind::Lt, TokenKind::LtEq],
       Precidence::Sum => [TokenKind::Plus, TokenKind::Minus],
       Precidence::Product => [TokenKind::Multiply, TokenKind::Divide, TokenKind::Percent],
-      Precidence::Unary => [TokenKind::Minus, TokenKind::Bang],
+      Precidence::Unary => [TokenKind::Bang, TokenKind::Minus, TokenKind::BAnd],
       _ => None
     };
   }

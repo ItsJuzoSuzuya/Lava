@@ -6,9 +6,7 @@ import codegen;
 import codegen_ctx;
 import llvm;
 import type;
-import std::math::{min, exp};
 import std::result::{Result};
-import token;
 import operators;
 import std::string::{Print};
 import diagnostic;
@@ -31,10 +29,36 @@ pub class Expression {
         let int = val ? 1 : 0;
         return ctx.context.bool_type().const_int(int as uint64, false);
       },
+      ExprKind::CharLiteral(c) => {
+        return ctx.context.int_type(8).const_int(c as uint64, false);
+      }
       ExprKind::IntLiteral(val) => match self.ty {
         Type::Int(bits, _) => return ctx.context.int_type(bits).const_int(val as uint64, true)
         _ => return None
       },
+      ExprKind::NewBuffer(size) => match self.ty {
+        Type::Buffer(inner) => {
+          let count = size.codegen_value(ctx) ?? return None;
+          let memory = ctx.builder.build_array_malloc(inner.to_llvm(ctx), count);
+
+          let buffer = ctx.build_struct(self.ty.to_llvm(ctx));
+          ctx.builder.build_insertvalue(buffer, memory, 0);
+          ctx.builder.build_insertvalue(buffer, count, 1);
+          return buffer;
+        }
+        _ => return None
+      }
+      ExprKind::NewShared(expr) => {
+        let value = expr.get().codegen(ctx) ?? return None;
+        return ctx.new_shared(value);
+      }
+      ExprKind::StringLiteral(string) => {
+        let buffer_ty = type::Type::Buffer(shared(type::Type::Char)).to_llvm(ctx);
+        let buffer = ctx.build_struct(buffer_ty);
+        let count = ctx.context.int_type(64).const_int(string.len() as uint64, false);
+        let cls = ctx.call_fn("String", &[buffer, count]);
+        return cls;
+      }
 
       ExprKind::BinaryExpr(lhs, op, rhs) => {
         let l = lhs.codegen(ctx) ?? return None;
@@ -55,10 +79,14 @@ pub class Expression {
         };
       }
       ExprKind::UnaryExpr(op, expr) => {
+        if op is UnaryOp::Ref && expr.kind is ExprKind::Identifier(name) 
+          return ctx.variable_address(name);
         let val = expr.codegen(ctx) ?? return None;
         return match op {
-          UnaryOp::Negation => ctx.builder.build_neg(val, "neg"),
           UnaryOp::Bang => ctx.builder.build_not(val, "not")
+          UnaryOp::Negation => ctx.builder.build_neg(val, "neg"),
+          UnaryOp::Ref => None
+
         };
       }
 
@@ -103,8 +131,12 @@ pub class Expression {
       },
       ExprKind::FunctionCall(method, receiver, args) => {
         mut values = Vector<Value>();
-        if receiver is Some(rec) 
-          values.push(rec.codegen_value(ctx) ?? return None);
+        if receiver is Some(rec) {
+          if rec.kind is ExprKind::Identifier(name) && rec.ty is not Type::Ref
+            values.push(ctx.variable_address(name) ?? return None);
+          else
+            values.push(rec.codegen_value(ctx) ?? return None);
+        } 
 
         for arg in args {
           values.push(arg.codegen_value(ctx) ?? return None);
@@ -112,7 +144,15 @@ pub class Expression {
         return ctx.call_fn(method, &values);
       }
       ExprKind::FieldAccess(field, struct_ref) => {
+        if struct_ref.kind is ExprKind::Identifier(name) && name == "init" 
+          return ctx.load_variable(field);
+
         let value = struct_ref.codegen_value(ctx) ?? return None;
+        if struct_ref.ty is Type::Ref(inner) {
+          let index = ctx.field_index(field, inner.to_string()) ?? return None;
+          let address = ctx.builder.build_struct_gep(inner.to_llvm(ctx), value, index as uint32);
+          return ctx.builder.build_load(self.ty.to_llvm(ctx), address, "rfield");
+        }
         let index = ctx.field_index(field, struct_ref.ty.to_string()) ?? return None;
         return ctx.builder.extract_value(value, index as uint32);
       }
@@ -127,7 +167,7 @@ pub class Expression {
       Type::Array(elem, length) => {
         mut i: uint32 = 0;
         while i < length {
-          let item = ctx.builder.extract_value(value, i, "item");
+          let item = ctx.builder.extract_value(value, i);
           self.print_args(ctx, item, elem, args);
           i += 1;
         }
@@ -181,7 +221,7 @@ pub class Expression {
 }
 
 impl Codegen for Expression {
-  pub func codegen(&self, ctx: &CodegenContext) -> Option<Value> {
+  pub func codegen(&self, mut ctx: &CodegenContext) -> Option<Value> {
     return self.codegen_value(ctx);
   }
 }
@@ -189,7 +229,12 @@ impl Codegen for Expression {
 pub enum ExprKind {
   Array => Vector<Expression>,
   Boolean => bool,
+  CharLiteral => char,
   IntLiteral => int64,
+  NewBuffer => Unique<Expression>,
+  NewShared => Unique<Expression>,
+  StringLiteral => String,
+
 
   BinaryExpr => {
       lhs: Unique<Expression>,
@@ -235,12 +280,16 @@ impl Print for ExprKind {
         return string;
       }
       ExprKind::Boolean(val) => val.to_string()
+      ExprKind::CharLiteral(c) => "'" + c + "'"
       ExprKind::IntLiteral(val) => val.to_string()
+      ExprKind::NewBuffer(size) => "Buffer(" + size.kind.to_string() + ")"
+      ExprKind::NewShared(inner) => "shared(" + inner.kind.to_string() + ")"
+      ExprKind::StringLiteral(string) => "\"" + string + '"'
 
       ExprKind::BinaryExpr(lhs, op, rhs) => lhs.kind.to_string() + " " + op.to_string() + " " + rhs.kind.to_string()
       ExprKind::UnaryExpr(op, expr) => op.to_string() + expr.kind.to_string()
 
-      ExprKind::If(condition, if_then, if_else) => ""
+      ExprKind::If => ""
 
       ExprKind::Identifier(id) => id
       ExprKind::FunctionCall(function, receiver, _) => receiver is Some(rec) 
@@ -278,7 +327,7 @@ pub class Block {
 
   /// Codegen an conditional branch by its body and optional terminator
   /// Returns if the branch was terminated
-  pub func codegen_branch(&self, ctx: &CodegenContext, next: BasicBlock) -> Branch {
+  pub func codegen_branch(&self, mut ctx: &CodegenContext, next: BasicBlock) -> Branch {
     let value = self.codegen_body(ctx);
     let end = ctx.builder.get_insert_block();
     if end.has_terminator() 
@@ -289,7 +338,7 @@ pub class Block {
   }
 }
 
-pub class Branch {
+pub struct Branch {
   pub value: Option<Value>;
   pub end: BasicBlock;
   pub terminated: bool;

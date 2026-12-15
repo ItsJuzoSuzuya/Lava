@@ -318,3 +318,213 @@ func pick(o: Option<int32>) -> int32 {
 }
 print(pick(Some(3)));
 --- lint
+
+=== compound assignment changes the variable
+func count(n: int32) -> int32 {
+  mut i = n;
+  while i > 0 {
+    i -= 1;
+  }
+  return i;
+}
+mut s = "a";
+s += "b";
+print(s);
+print(count(2));
+--- lint
+
+=== mut & parameter passed on or assigned is changed and used
+class Point {
+  pub x: int32 = x;
+
+  Constructor(x: int32);
+}
+func set(mut p: &Point) {
+  p.x = 5;
+}
+func pass_on(mut p: &Point) {
+  set(p);
+}
+func replace(mut n: &int32) {
+  n = 2;
+}
+mut p = Point { x: 1 };
+pass_on(&p);
+mut n: int32 = 1;
+replace(&n);
+print(p.x + n);
+--- lint
+
+=== changing a match binding or for loop variable changes what it comes from
+import std::vector::{Vector};
+enum Shape {
+  Dots => Vector<int32>,
+  Empty,
+}
+func add(mut dots: &Vector<int32>) {
+  dots.push(1);
+}
+func grow(mut shape: &Shape) {
+  match shape {
+    Shape::Dots(dots) => add(dots),
+    Shape::Empty => {}
+  }
+}
+func reset(mut n: &int32) {
+  n = 0;
+}
+func clear(mut all: &Vector<int32>) {
+  for n in all {
+    reset(n);
+  }
+}
+mut shape = Shape::Dots(Vector<int32>());
+grow(&shape);
+mut v = Vector<int32>();
+v.push(3);
+clear(&v);
+print(v[0]);
+--- lint
+
+=== parameters of trait methods are fixed by the trait
+import std::vector::{Vector};
+trait Fill {
+  func fill(&self, mut into: &Vector<int32>);
+}
+class Zero {
+  Constructor();
+}
+impl Fill for Zero {
+  func fill(&self, mut into: &Vector<int32>) {
+    into.push(0);
+  }
+}
+mut v = Vector<int32>();
+Zero().fill(&v);
+print(v.len());
+--- lint
+
+=== mut & parameter only read through a match or for loop
+import std::vector::{Vector};
+enum Shape {
+  Dots => Vector<int32>,
+  Empty,
+}
+func show(mut shape: &Shape) {
+  match shape {
+    Shape::Dots(dots) => print(dots.len()),
+    Shape::Empty => {}
+  }
+}
+func total(mut all: &Vector<int32>) -> int32 {
+  mut sum = 0;
+  for n in all {
+    sum += n;
+  }
+  return sum;
+}
+mut shape = Shape::Empty;
+show(&shape);
+mut v = Vector<int32>();
+v.push(1);
+print(total(&v));
+--- lint
+main.lv:6:15 unused_mut: 'shape' is never changed, it can be declared with 'let'
+main.lv:12:16 unused_mut: 'all' is never changed, it can be declared with 'let'
+
+=== import used in a type argument
+import std::vector::{Vector};
+import shapes;
+
+pub class Holder {
+  pub dots: Vector<Dot>;
+}
+--- file shapes.lv
+pub class Dot {
+  pub x: int32 = x;
+
+  Constructor(x: int32);
+}
+--- lint
+
+=== import used in a variant value
+import shapes;
+
+pub enum Kind {
+  One => Dot,
+  Empty,
+}
+--- file shapes.lv
+pub class Dot {
+  pub x: int32 = x;
+
+  Constructor(x: int32);
+}
+--- lint
+
+=== import used in a variant field
+import std::vector::{Vector};
+import shapes;
+
+pub enum Kind {
+  Many => {
+    dots: Vector<Dot>,
+  }
+  Empty,
+}
+--- file shapes.lv
+pub class Dot {
+  pub x: int32 = x;
+
+  Constructor(x: int32);
+}
+--- lint
+
+=== import used in a type argument of a return type
+import std::option::{Option};
+import shapes;
+
+pub func first() -> Option<Dot> {
+  return None;
+}
+--- file shapes.lv
+pub class Dot {
+  pub x: int32 = x;
+
+  Constructor(x: int32);
+}
+--- lint
+
+=== a changed copy of a struct that's never read
+pub struct Span {
+  pub line: int32;
+  pub len: int32;
+}
+pub class Token {
+  pub span: Span;
+
+  pub func shrink(&self) {
+    mut s = self.span;
+    s.len = 5;
+  }
+
+  pub func shorter(&self) -> int32 {
+    mut s = self.span;
+    s.len = 5;
+    return s.len;
+  }
+}
+--- lint
+main.lv:9:9 lost_change: the change to 's' is lost: it's a copy of 'self.span' and never read. Change 'self.span' directly
+
+=== a big struct
+pub struct Small {
+  pub a: int64;
+  pub b: int64;
+}
+pub struct Big {
+  pub data: int32[32];
+  pub small: Small;
+}
+--- lint
+main.lv:5:12 large_struct: 'Big' is a struct of about 144 bytes, it's copied on every use. Make it a class if that's too slow

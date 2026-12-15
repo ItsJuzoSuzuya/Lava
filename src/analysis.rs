@@ -50,6 +50,9 @@ pub struct Def {
     pub mutable: bool,
     /// Whether a method takes `mut &self`.
     pub mut_self: bool,
+    /// For each parameter after `self`, whether it's a `mut &`, which may
+    /// change the argument it's given.
+    pub mut_ref_params: Vec<bool>,
     /// Whether a function of a type takes `self`. Without, it's called like
     /// `Type::function()` instead of on a value.
     pub takes_self: bool,
@@ -72,6 +75,15 @@ pub struct Def {
     /// Whether it was only seen in a generic template that's never used, so
     /// sema didn't check it and types are unknown.
     pub unchecked: bool,
+    /// The variable a match binding or the value of a `for` loop comes out
+    /// of, which is changed when the binding is.
+    pub root: Option<usize>,
+    /// For a `mut` variable made from a struct in a place, like `mut s = self.span`,
+    /// that place as written. The variable is a copy, changing it doesn't change the place.
+    pub copy_of: Option<String>,
+    /// How many of [`Def::reads`] are only the start of a field being assigned,
+    /// like `s` in `s.len = 5`, which don't read its value.
+    pub field_writes: usize,
 }
 
 /// How a [`Reference`] uses its [`Def`].
@@ -99,17 +111,36 @@ pub struct FileInfo {
     lines: Vec<Vec<char>>,
     /// The modules this file imports with the position of each `import`.
     pub imports: Vec<(String, Span)>,
+    /// Where a struct in a variable, field or element is copied, see
+    /// [`crate::program::CheckedModule::copies`].
+    pub copies: Vec<Span>,
+    /// Where a struct is copied at all, see
+    /// [`crate::program::CheckedModule::every_copy`].
+    pub every_copy: Vec<Span>,
 }
 
 impl FileInfo {
     fn new(path: PathBuf, name: String, source: String, imports: Vec<(String, Span)>) -> Self {
         let lines = source.lines().map(|l| l.chars().collect()).collect();
-        Self { path, name, source, lines, imports }
+        Self { path, name, source, lines, imports, copies: Vec::new(), every_copy: Vec::new() }
     }
 
     /// Text of line `line`, empty past the end.
     pub fn line(&self, line: usize) -> &[char] {
         self.lines.get(line).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// The `///` comment right above line `line`, without the slashes, one
+    /// line of text per comment line. Empty if there's none.
+    pub fn doc_comment(&self, line: usize) -> String {
+        let mut docs = Vec::new();
+        for above in (0..line).rev() {
+            let text: String = self.line(above).iter().collect();
+            let Some(doc) = text.trim_start().strip_prefix("///") else { break };
+            docs.push(doc.strip_prefix(' ').unwrap_or(doc).to_string());
+        }
+        docs.reverse();
+        docs.join("\n")
     }
 
     /// Position of the whole word `word` at or after `from`, within a few lines.
@@ -236,6 +267,24 @@ pub struct Index {
     /// Keys standing for the definition of another key, with the type the
     /// impl is for: default trait methods copied into impls.
     aliases: Vec<(String, String, String)>,
+    /// Names of the classes declared with `struct`, generic ones by their template's name.
+    pub structs: HashSet<String>,
+    /// The field types of each class and struct by name, to tell about how many
+    /// bytes a struct is, see [`Index::size_of`].
+    pub struct_fields: HashMap<String, Vec<Type>>,
+}
+
+/// The place `expr` reads as written, like `self.span`, or `None` if it isn't
+/// a variable or a field of one.
+fn place_text(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Identifier(name) => Some(name.clone()),
+        ExprKind::FieldAccess { object, field } => Some(format!("{}.{}", place_text(object)?, field)),
+        // A struct holding a `Shared` or `String` is copied through the built-in clone
+        ExprKind::FunctionCall { receiver: Some(receiver), mangled: Some(mangled), .. } if mangled == crate::sema::COPY =>
+            place_text(receiver),
+        _ => None,
+    }
 }
 
 /// The name of a generic's template for one of its instances, like `Box` for
@@ -250,6 +299,30 @@ pub fn template_name(name: &str) -> String {
         }
         false
     }).collect()
+}
+
+/// The types of a list like `Dot, Vector<int32>` written between `<` and `>`
+/// or `(` and `)`, split at the commas outside of the inner ones.
+fn split_type_args(list: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    for (i, c) in list.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                items.push(list[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = list[start..].trim();
+    if !last.is_empty() {
+        items.push(last);
+    }
+    items
 }
 
 /// `ty` as it's written in code.
@@ -323,6 +396,35 @@ const BUILTINS: &[(&str, &str, &str)] = &[
 ];
 
 impl Index {
+    /// Whether values of `ty` are of a `struct`, which copies them.
+    pub fn is_struct(&self, ty: &Type) -> bool {
+        matches!(ty, Type::Class(name) if self.structs.contains(&template_name(name)))
+    }
+
+    /// About how many bytes a value of `ty` takes, without the padding between
+    /// fields. `None` if that isn't known, like for a type parameter.
+    pub fn size_of(&self, ty: &Type) -> Option<usize> {
+        self.size_within(ty, 0)
+    }
+
+    /// [`Index::size_of`], giving up on types nested deeper than any real one.
+    fn size_within(&self, ty: &Type, depth: usize) -> Option<usize> {
+        if depth > 64 {
+            return None;
+        }
+        Some(match ty {
+            Type::Bool | Type::Char => 1,
+            Type::Int { bits, .. } | Type::Float { bits } => (*bits / 8) as usize,
+            // Addresses, a `Buffer` and a function value are one too
+            Type::Ref(_) | Type::Unique(_) | Type::Shared(_) | Type::Buffer(_) | Type::Handle(_) | Type::Function { .. } => 8,
+            Type::Slice(_) => 16,
+            Type::Array(element, len) => self.size_within(element, depth + 1)? * *len as usize,
+            Type::Tuple(items) => items.iter().map(|t| self.size_within(t, depth + 1)).sum::<Option<usize>>()?,
+            Type::Class(name) => self.struct_fields.get(name)?.iter().map(|t| self.size_within(t, depth + 1)).sum::<Option<usize>>()?,
+            _ => return None,
+        })
+    }
+
     /// Indexes `modules`, the result of checking the modules of `graph`.
     pub fn build(graph: &ModuleGraph, modules: &[CheckedModule]) -> Index {
         let files = graph.modules.iter().map(|m| {
@@ -339,6 +441,8 @@ impl Index {
             impl_methods: HashMap::new(),
             handle_bases: HashMap::new(),
             aliases: Vec::new(),
+            structs: HashSet::new(),
+            struct_fields: HashMap::new(),
         };
 
         for (key, name, signature) in BUILTINS {
@@ -400,6 +504,8 @@ impl Index {
 
         for module in modules {
             let Some(file) = file_of(&module.path) else { continue };
+            index.files[file].copies = module.copies.clone();
+            index.files[file].every_copy = module.every_copy.clone();
             for (name, span) in index.files[file].imports.clone() {
                 if let Some(&module_def) = index.by_key.get(&format!("module:{}", name)) {
                     index.add_ref(file, span, module_def, RefKind::Read);
@@ -447,7 +553,17 @@ impl Index {
     /// if a template and its instances use it.
     fn add_ref(&mut self, file: usize, span: Span, def: usize, kind: RefKind) {
         let key = (file, span.line, span.col);
-        if self.ref_at.contains_key(&key) || self.def_at.get(&key) == Some(&def) {
+        if let Some(&existing) = self.ref_at.get(&key) {
+            // `i -= 1` is `i = i - 1`, both `i` at the same place: the read is
+            // recorded first, the write must still count
+            let reference = &mut self.refs[existing];
+            if reference.def == def && reference.kind == RefKind::Read && kind == RefKind::Write {
+                reference.kind = RefKind::Write;
+                self.defs[def].writes += 1;
+            }
+            return;
+        }
+        if self.def_at.get(&key) == Some(&def) {
             return;
         }
         match kind {
@@ -528,6 +644,8 @@ impl Index {
                 def.container = container.as_ref().map(|(id, _, _)| *id);
                 def.public = matches!(visibility, Visibility::Public) || public || kind == DefKind::Constructor;
                 def.mut_self = params.iter().any(|p| p.name == "self" && p.mutable);
+                def.mut_ref_params = params.iter().filter(|p| p.name != "self")
+                    .map(|p| p.mutable && matches!(p.ty, Type::Ref(_))).collect();
                 def.takes_self = params.iter().any(|p| p.name == "self");
                 def.in_trait = matches!(&container, Some((_, _, Some(_))));
                 def.has_body = body.is_some();
@@ -540,18 +658,23 @@ impl Index {
                     }
                 }
             }
-            DeclarationKind::Class { name, type_params, fields, methods } => {
+            DeclarationKind::Class { name, type_params, fields, methods, is_struct } => {
                 let span = self.name_after(file, &decl.span, name);
                 let mut def = Def::new(name, DefKind::Class, Some(file), span);
                 let shown_fields: Vec<String> = fields.iter()
                     .map(|f| format!("    {}{}: {}", if matches!(f.visibility, Visibility::Public) { "pub " } else { "" }, f.name, show_type(&f.ty)))
                     .collect();
-                def.signature = format!("{}class {}{} {{\n{}\n}}", if public { "pub " } else { "" }, name, show_type_params(type_params), shown_fields.join("\n"));
+                let keyword = if *is_struct { "struct" } else { "class" };
+                def.signature = format!("{}{} {}{} {{\n{}\n}}", if public { "pub " } else { "" }, keyword, name, show_type_params(type_params), shown_fields.join("\n"));
                 def.ty = Type::Class(name.clone());
                 def.public = public;
                 def.end_line = self.files[file].closing_brace(&def.span).map(|(l, _)| l).unwrap_or(def.span.line);
                 let class = self.push_def(def);
                 self.by_key.insert(format!("class:{}", name), class);
+                if *is_struct {
+                    self.structs.insert(template_name(name));
+                }
+                self.struct_fields.insert(name.clone(), fields.iter().map(|f| f.ty.clone()).collect());
 
                 for field in fields {
                     let span = self.files[file].word_before(&field.ty_span, &field.name).unwrap_or(field.ty_span.clone());
@@ -686,6 +809,25 @@ impl Index {
             .or_else(|| self.defs.iter().position(|d| d.file == Some(file) && d.kind != DefKind::Module && contains(&d.span)))
     }
 
+    /// Whether the use of a struct variable at the position copies it, `None`
+    /// if there's no use of one there. Using it as a value moves it at its
+    /// last use, a `&` or a method call lends it, those aren't copies.
+    pub fn copies_at(&self, file: usize, line: usize, col: usize) -> Option<bool> {
+        let contains = |span: &Span| span.line == line && col >= span.col && col <= span.col + span.len;
+        let use_ = self.refs.iter().find(|r| r.file == file && contains(&r.span))?;
+        let def = &self.defs[use_.def];
+        // A `&` to a struct is copied where a struct is taken, otherwise it's only a reference
+        let (ty, reference) = match &def.ty {
+            Type::Ref(inner) => (&**inner, true),
+            ty => (ty, false),
+        };
+        if !matches!(def.kind, DefKind::Variable | DefKind::Param) || !(self.is_struct(ty) || ty.is_string()) {
+            return None;
+        }
+        let copied = self.files[file].every_copy.iter().any(|c| c.line == use_.span.line && c.col == use_.span.col);
+        (copied || !reference).then_some(copied)
+    }
+
     /// Every position of `def`'s name: its declaration first, then its uses.
     pub fn occurrences(&self, def: usize) -> Vec<(usize, Span)> {
         let mut found = Vec::new();
@@ -699,6 +841,16 @@ impl Index {
     }
 
     /// Markdown describing `def`, for hovering over it.
+    /// The `///` comment above the declaration of `def`, empty if there's none.
+    pub fn docs(&self, def: usize) -> String {
+        let d = &self.defs[def];
+        match (d.kind, d.file) {
+            // A parameter's line usually is its function's, it would get the function's comment
+            (DefKind::Variable | DefKind::Param, _) | (_, None) => String::new(),
+            (_, Some(file)) => self.files[file].doc_comment(d.span.line),
+        }
+    }
+
     pub fn describe(&self, def: usize) -> String {
         let d = &self.defs[def];
         let code = match d.kind {
@@ -716,11 +868,22 @@ impl Index {
             DefKind::Variable | DefKind::Param => "",
             _ => d.file.map(|f| self.files[f].name.as_str()).unwrap_or(""),
         };
-        if place.is_empty() {
-            format!("```lava\n{}\n```", code)
-        } else {
-            format!("```lava\n{}\n```\n\n*in module `{}`*", code, place)
+        let docs = self.docs(def);
+        let mut text = format!("```lava\n{}\n```", code);
+        if !docs.is_empty() {
+            text += &format!("\n\n{}", docs);
         }
+        // Copy hints only mark copies that matter, this says what an unmarked use does
+        if matches!(d.kind, DefKind::Variable | DefKind::Param) && self.is_struct(&d.ty) {
+            text += &format!("\n\n*`{}` is a struct: copied where it's used again later, moved at its last use*",
+                self.written(&show_type(&d.ty)));
+        } else if matches!(d.kind, DefKind::Variable | DefKind::Param) && d.ty.is_string() {
+            text += "\n\n*copied where it's used again later, sharing its bytes, moved at its last use*";
+        }
+        if !place.is_empty() {
+            text += &format!("\n\n*in module `{}`*", place);
+        }
+        text
     }
 
     /// `code` like it's written, without the modules names are from:
@@ -893,6 +1056,7 @@ impl Def {
             public: false,
             mutable: false,
             mut_self: false,
+            mut_ref_params: Vec::new(),
             takes_self: false,
             in_trait: false,
             has_body: false,
@@ -904,6 +1068,9 @@ impl Def {
             mutations: 0,
             borrowed: false,
             unchecked: false,
+            root: None,
+            copy_of: None,
+            field_writes: 0,
         }
     }
 }
@@ -924,11 +1091,34 @@ struct Walker<'a> {
     /// Last line of the body of the `if` or `while` whose condition is walked,
     /// where the names an `is` in it binds are visible.
     is_scope_end: Option<usize>,
+    /// The variable the value a pattern is walked for comes out of, the root
+    /// of the names it binds.
+    pattern_root: Option<usize>,
+    /// Roots of the names the compiler binds and nobody can write, like the
+    /// value of a `for` loop before it's given the loop variable's name.
+    hidden_roots: HashMap<String, Option<usize>>,
 }
 
 impl<'a> Walker<'a> {
     fn new(index: &'a mut Index, file: usize, checked: bool) -> Self {
-        Self { index, file, scopes: vec![HashMap::new()], class: None, function: None, checked, is_scope_end: None }
+        Self { index, file, scopes: vec![HashMap::new()], class: None, function: None, checked, is_scope_end: None,
+            pattern_root: None, hidden_roots: HashMap::new() }
+    }
+
+    /// Walks `pattern` like [`Walker::pattern`], for a value that comes out of `value`.
+    fn pattern_of(&mut self, value: &Expr, pattern: &Pattern, from: &Span, scope_end: usize) {
+        let root = self.root_def(value);
+        let outer = std::mem::replace(&mut self.pattern_root, root);
+        self.pattern(pattern, from, scope_end);
+        self.pattern_root = outer;
+    }
+
+    /// Declares the name `name` a pattern binds.
+    fn bind(&mut self, name: &str, span: Span, ty: &Type, scope_end: usize) {
+        let id = self.declare_local(name, span, DefKind::Variable, ty, false, scope_end);
+        if self.index.defs[id].root.is_none() && self.pattern_root != Some(id) {
+            self.index.defs[id].root = self.pattern_root;
+        }
     }
 
     /// Walks `condition` of an `if` or `while` whose body ends at line `end`,
@@ -977,36 +1167,80 @@ impl<'a> Walker<'a> {
         self.index.add_ref(self.file, span, def, kind);
     }
 
-    /// Marks the variable at the root of `expr`, like `p` in `p.a.b`, as changed.
+    /// Marks the variable at the root of `expr`, like `p` in `p.a.b`, as changed,
+    /// and what it comes out of, like `decl` of `body` in `match decl.ty { Function(body) => ... }`.
     fn mutate_root(&mut self, expr: &Expr) {
-        if let Some(def) = self.root_def(expr) {
+        let mut next = self.root_def(expr);
+        // Bounded, in case roots shared by a template and its instances loop
+        for _ in 0..64 {
+            let Some(def) = next else { break };
             self.index.defs[def].mutations += 1;
+            next = self.index.defs[def].root;
         }
     }
 
     fn root_def(&self, expr: &Expr) -> Option<usize> {
         match &expr.kind {
-            ExprKind::Identifier(name) => self.lookup(name),
+            ExprKind::Identifier(name) => self.lookup(name)
+                .or_else(|| self.hidden_roots.get(name).copied().flatten()),
             ExprKind::FieldAccess { object, .. } | ExprKind::Index { object, .. } => self.root_def(object),
+            ExprKind::Ref(inner) | ExprKind::Deref(inner) => self.root_def(inner),
             ExprKind::FunctionCall { receiver: Some(receiver), .. } => self.root_def(receiver),
             _ => None,
         }
     }
 
     /// Records a use of the class or enum named in the type annotation `ty` at `span`.
+    /// References the classes and enums of the type `ty` written at `span`,
+    /// with what's inside it, like `Vector` and `Dot` of `Vector<Dot>`.
     fn type_ref(&mut self, ty: &Type, span: &Span) {
-        let name = match ty {
-            Type::Class(n) | Type::Enum(n) | Type::Generic { name: n, .. } => template_name(n),
-            Type::Ref(inner) | Type::Unique(inner) | Type::Shared(inner) => return self.type_ref(inner, span),
-            _ => return,
-        };
-        // Written like `Option`, for `option::Option`
-        let Some(spelling) = self.index.files[self.file].spelling_at(span, &name) else { return };
-        let len = spelling.chars().count();
-        let def = self.index.key(&format!("class:{}", name)).or_else(|| self.index.key(&format!("enum:{}", name)));
-        if let Some(def) = def {
-            self.reference(Span { len, ..span.clone() }, def, RefKind::Read);
+        self.type_ref_from(ty, span);
+    }
+
+    /// [`Walker::type_ref`] for `ty` written at or after `from`. Gives where to
+    /// look for what's written after it.
+    fn type_ref_from(&mut self, ty: &Type, from: &Span) -> Span {
+        match ty {
+            Type::Ref(inner) | Type::Unique(inner) | Type::Shared(inner) | Type::Buffer(inner)
+                | Type::Array(inner, _) | Type::Slice(inner) => self.type_ref_from(inner, from),
+            // Also the fields of a variant like `Function => { args: ..., body: ... }`
+            Type::Tuple(items) => items.iter().fold(from.clone(), |at, item| self.type_ref_from(item, &at)),
+            Type::Generic { name, args } => {
+                let at = self.named_type_ref(&template_name(name), from);
+                args.iter().fold(at, |at, arg| self.type_ref_from(arg, &at))
+            }
+            // An instance keeps its type arguments in its name, like `Vector<Dot>`
+            Type::Class(name) | Type::Enum(name) | Type::Object(name) => self.written_type_ref(name, from),
+            _ => from.clone(),
         }
+    }
+
+    /// [`Walker::type_ref_from`] for a type as its name says, like `Vector<&Dot>`.
+    fn written_type_ref(&mut self, name: &str, from: &Span) -> Span {
+        let name = name.trim().trim_start_matches("mut ").trim_start_matches('&').trim();
+        if let Some(items) = name.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
+            return split_type_args(items).into_iter().fold(from.clone(), |at, item| self.written_type_ref(item, &at));
+        }
+        let at = self.named_type_ref(&template_name(name), from);
+        let args = name.find('<').and_then(|start| name.rfind('>').map(|end| &name[start + 1..end]));
+        split_type_args(args.unwrap_or("")).into_iter().fold(at, |at, arg| self.written_type_ref(arg, &at))
+    }
+
+    /// References the class or enum `name` written at or after `from`. Gives
+    /// the position after it, `from` if it isn't a class or enum or isn't found.
+    fn named_type_ref(&mut self, name: &str, from: &Span) -> Span {
+        let def = self.index.key(&format!("class:{}", name)).or_else(|| self.index.key(&format!("enum:{}", name)));
+        let Some(def) = def else { return from.clone() };
+        let file = &self.index.files[self.file];
+        // Written like `Option`, for `option::Option`
+        let span = match file.spelling_at(from, name) {
+            Some(spelling) => Some(Span { len: spelling.chars().count(), ..from.clone() }),
+            None => file.word_after(from, name),
+        };
+        let Some(span) = span else { return from.clone() };
+        let after = Span { col: span.col + span.len, len: 0, ..span.clone() };
+        self.reference(span, def, RefKind::Read);
+        after
     }
 
     fn block(&mut self, stmts: &[Stmt], scope_end: usize) {
@@ -1228,7 +1462,19 @@ impl<'a> Walker<'a> {
                     Type::Unknown => typedef.clone().unwrap_or_else(|| self.unchecked_type(value)),
                     ty => ty.clone(),
                 };
-                self.declare_local(name, span, DefKind::Variable, &ty, *mutable, usize::MAX);
+                let id = self.declare_local(name, span, DefKind::Variable, &ty, *mutable, usize::MAX);
+                // `mut s = self.span` with a struct copies it, changing `s` leaves `self.span` as it is
+                if *mutable && self.index.is_struct(&ty) {
+                    self.index.defs[id].copy_of = place_text(value);
+                }
+                // A `for` loop's hidden iterator `for$1 = values` and its variable `x = for$1$value`
+                // stand for the values, changing them changes those
+                let made_up = |name: &str| name.contains('$');
+                let from_loop = made_up(name) || matches!(&value.kind, ExprKind::Identifier(v) if made_up(v));
+                if from_loop && self.index.defs[id].root.is_none() {
+                    let root = self.root_def(value).filter(|&root| root != id);
+                    self.index.defs[id].root = root;
+                }
             }
             StmtKind::Destructure { names, value, mutable } => {
                 self.expr(value);
@@ -1255,7 +1501,7 @@ impl<'a> Walker<'a> {
                         self.stmt(stmt);
                     }
                 }
-                self.pattern(pattern, &stmt.span, usize::MAX);
+                self.pattern_of(value, pattern, &stmt.span, usize::MAX);
             }
             StmtKind::While { condition, body } => {
                 let end = self.block_end(&stmt.span);
@@ -1318,7 +1564,7 @@ impl<'a> Walker<'a> {
                     // variant's like `T` is all there is
                     Some(Pattern::Literal(Expr { kind: ExprKind::Identifier(name), span, ty: Type::Unknown })) if is_written_name(name) => {
                         let ty = variant_def.map(|d| self.index.defs[d].ty.clone()).unwrap_or(Type::Unknown);
-                        self.declare_local(name, span.clone(), DefKind::Variable, &ty, false, scope_end);
+                        self.bind(name, span.clone(), &ty, scope_end);
                     }
                     // Sema's types of this instance, like `Token` of `Ok(token)` on a `Result<Token, String>`
                     Some(payload) => self.pattern(payload, &after_variant, scope_end),
@@ -1329,7 +1575,9 @@ impl<'a> Walker<'a> {
             // of a `for` loop, aren't written anywhere
             Pattern::Literal(Expr { kind: ExprKind::Identifier(name), span, ty }) => {
                 if is_written_name(name) {
-                    self.declare_local(name, span.clone(), DefKind::Variable, ty, false, scope_end);
+                    self.bind(name, span.clone(), ty, scope_end);
+                } else {
+                    self.hidden_roots.insert(name.clone(), self.pattern_root);
                 }
             }
             Pattern::Literal(expr) => self.expr(expr),
@@ -1341,7 +1589,7 @@ impl<'a> Walker<'a> {
                 if let Some(rest) = rest {
                     if let Some(name) = &rest.binding {
                         if let Some(span) = self.index.files[file].word_after(&rest.span, name) {
-                            self.declare_local(name, span, DefKind::Variable, &rest.ty, false, scope_end);
+                            self.bind(name, span, &rest.ty, scope_end);
                         }
                     }
                 }
@@ -1383,7 +1631,7 @@ impl<'a> Walker<'a> {
                 .max()
                 .unwrap_or(arm.span.line);
             let arm_end = if self.index.files[file].line(arm.span.line).contains(&'{') { self.block_end(&arm.span).max(arm_end) } else { arm_end };
-            self.pattern(&arm.pattern, &arm.span, arm_end);
+            self.pattern_of(scrutinee, &arm.pattern, &arm.span, arm_end);
             for stmt in &arm.block.stmts {
                 self.stmt(stmt);
             }
@@ -1404,7 +1652,7 @@ impl<'a> Walker<'a> {
             ExprKind::Is { value, pattern } => {
                 self.expr(value);
                 let end = self.is_scope_end.unwrap_or(expr.span.line);
-                self.pattern(pattern, &expr.span, end);
+                self.pattern_of(value, pattern, &expr.span, end);
             }
             ExprKind::If { condition, then_block, else_block } =>
                 self.if_branches(&expr.span, condition, then_block, else_block.as_ref()),
@@ -1451,6 +1699,8 @@ impl<'a> Walker<'a> {
                     }
                     if self.index.defs[def].mut_self {
                         match receiver {
+                            // A `for` loop's own `for$1.next()` only moves its hidden iterator on
+                            Some(receiver) if matches!(&receiver.kind, ExprKind::Identifier(v) if v.contains('$')) => {}
                             Some(receiver) => self.mutate_root(receiver),
                             // `self.change()` written as `change()` inside a method
                             None => if let Some(self_def) = self.lookup("self") {
@@ -1462,9 +1712,17 @@ impl<'a> Walker<'a> {
                 // A C function can write through what it's lent, like an out-parameter
                 // `&target` or a `&Buffer` it reads into
                 let writes_through = callee.is_some_and(|def| self.index.defs[def].kind == DefKind::Function && !self.index.defs[def].has_body);
-                for param in params {
+                let mut_ref_params = callee.map(|def| self.index.defs[def].mut_ref_params.clone()).unwrap_or_default();
+                for (i, param) in params.iter().enumerate() {
                     self.expr(param);
-                    if writes_through {
+                    // A `mut &` parameter may change what it's given, like `set(&p)`, or
+                    // `set(p)` passing on a `mut p: &Point`
+                    if mut_ref_params.get(i).copied().unwrap_or(false) {
+                        match &param.kind {
+                            ExprKind::Ref(place) => self.mutate_root(place),
+                            _ => self.mutate_root(param),
+                        }
+                    } else if writes_through {
                         match &param.kind {
                             ExprKind::Ref(place) => self.mutate_root(place),
                             ExprKind::Identifier(_) if matches!(param.ty, Type::Ref(_)) => self.mutate_root(param),
@@ -1493,6 +1751,16 @@ impl<'a> Walker<'a> {
                             self.reference(lhs.span.clone(), def, RefKind::Write);
                         }
                         self.mutate_root(object);
+                        // The `s` of `s.a.b = 1` was counted as read, but only says where to write
+                        let mut base = &**object;
+                        while let ExprKind::FieldAccess { object, .. } = &base.kind {
+                            base = object;
+                        }
+                        if let ExprKind::Identifier(name) = &base.kind {
+                            if let Some(def) = self.lookup(name) {
+                                self.index.defs[def].field_writes += 1;
+                            }
+                        }
                     }
                     // `a[i] = v` changes the array `a`
                     ExprKind::Index { object, .. } => {

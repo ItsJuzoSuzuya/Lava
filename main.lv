@@ -1,14 +1,10 @@
+pub class String {
+  pub bytes: Shared<Buffer<char>> = shared(init.bytes);
+  pub len: uint64 = init.length;
 
-class String {
-  len: int32;
-
-  func len(self){
-    return;
+  Constructor(bytes: Buffer<char>, length: uint64) {
   }
 }
 
-mut str = String(20);
-print(str.len());
-
-return 1;
-
+let string: String = "Hello World!";
+print(string.len);

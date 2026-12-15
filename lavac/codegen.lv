@@ -1,8 +1,6 @@
 import codegen_ctx;
 import llvm;
-import type;
 import std::option::{Option};
-import span;
 
 pub trait Codegen {
   pub func codegen(&self, mut ctx: &CodegenContext) -> Option<Value>;

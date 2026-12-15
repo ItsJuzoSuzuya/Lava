@@ -4,7 +4,7 @@ extern "open" func c_open(path: String, flags: int32, ..) -> int32;
 extern "close" func c_close(file: int32) -> int32;
 extern "access" func c_access(path: String, mode: int32) -> int32;
 
-pub class Path {
+pub struct Path {
   buffer: String = start;
 
   Constructor(start: String = "");
@@ -17,7 +17,7 @@ pub class Path {
     // A `/` between the two, unless there's one already or nothing to join onto
     let ends_with_slash = self.buffer.len() > 0 && self.buffer[self.buffer.len() - 1] == '/';
     mut joined = self.buffer.clone();
-    if self.buffer.len() > 0 && !ends_with_slash && !add.starts_with("/") {
+    if joined.len() > 0 && !ends_with_slash && !add.starts_with("/") {
       joined += "/";
     }
     joined += add;
@@ -79,12 +79,12 @@ pub trait AsPath {
 
 impl AsPath for String {
   func as_path(&self) -> Path {
-    return Path(self.clone());
+    return Path(self);
   }
 }
 
 impl AsPath for Path {
   func as_path(&self) -> Path {
-    return self.clone();
+    return self;
   }
 }

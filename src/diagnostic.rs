@@ -19,6 +19,9 @@ pub struct CompileError {
     pub source: String,
     /// File the error is in, if the code throwing it knew it.
     pub file: Option<PathBuf>,
+    /// A fix the language server offers: text to put at a position of the
+    /// same source, like `.clone()` after a moved value.
+    pub fix: Option<(Span, String)>,
 }
 
 impl CompileError {
@@ -41,12 +44,17 @@ impl CompileError {
 
 /// Stops compiling with the error `message` at `span` in `source`.
 pub fn throw(message: impl Into<String>, span: Option<Span>, source: &str) -> ! {
-    panic::panic_any(CompileError { message: message.into(), span, source: source.to_string(), file: None })
+    throw_with_fix(message, span, source, None)
+}
+
+/// Like [`throw`], with a [`CompileError::fix`].
+pub fn throw_with_fix(message: impl Into<String>, span: Option<Span>, source: &str, fix: Option<(Span, String)>) -> ! {
+    panic::panic_any(CompileError { message: message.into(), span, source: source.to_string(), file: None, fix })
 }
 
 /// Stops compiling with the error `message` at `span` in the file `file`.
 pub fn throw_in_file(message: impl Into<String>, span: Option<Span>, source: &str, file: PathBuf) -> ! {
-    panic::panic_any(CompileError { message: message.into(), span, source: source.to_string(), file: Some(file) })
+    panic::panic_any(CompileError { message: message.into(), span, source: source.to_string(), file: Some(file), fix: None })
 }
 
 /// Stops printing anything when the compiler panics, for tools that report
@@ -88,5 +96,5 @@ fn from_panic(payload: Box<dyn Any + Send>) -> CompileError {
             let col: usize = col.trim().parse().ok()?;
             Some(Span { line: line.saturating_sub(1), col: col.saturating_sub(1), len: 1 })
         });
-    CompileError { message, span, source: String::new(), file: None }
+    CompileError { message, span, source: String::new(), file: None, fix: None }
 }

@@ -109,6 +109,9 @@ struct Server {
     changed: Vec<PathBuf>,
     /// Parsed files, so a check only parses the ones that changed.
     parse_cache: RefCell<ParseCache>,
+    /// The copy hints of each file from its last check without errors, with
+    /// the text of their line, see [`Server::inlay_hints`].
+    hint_cache: RefCell<HashMap<PathBuf, Vec<(Span, String)>>>,
     shutdown: bool,
     exit_code: Option<u8>,
 }
@@ -182,6 +185,7 @@ impl Server {
                     "completionProvider": { "triggerCharacters": [".", ":"] },
                     "signatureHelpProvider": { "triggerCharacters": ["(", ","], "retriggerCharacters": [","] },
                     "codeActionProvider": { "codeActionKinds": ["quickfix"] },
+                    "inlayHintProvider": true,
                 },
                 "serverInfo": { "name": "lava-lsp", "version": env!("CARGO_PKG_VERSION") },
             }),
@@ -196,6 +200,7 @@ impl Server {
             "textDocument/prepareRename" => self.prepare_rename(params),
             "textDocument/rename" => self.rename(params)?,
             "textDocument/documentSymbol" => self.document_symbols(params),
+            "textDocument/inlayHint" => self.inlay_hints(params),
             "workspace/symbol" => self.workspace_symbols(params),
             "textDocument/completion" => self.completion(params),
             "textDocument/signatureHelp" => self.signature_help(params),
@@ -482,7 +487,14 @@ impl Server {
         let Some((_, analysis, file, line, col)) = self.at(params) else { return Value::Null };
         let index = &analysis.index;
         let Some(def) = index.def_at_position(file, line, col) else { return Value::Null };
-        json!({ "contents": { "kind": "markdown", "value": index.describe(def) } })
+        let mut text = index.describe(def);
+        // On a use of a struct variable: what this use does
+        match index.copies_at(file, line, col) {
+            Some(true) => text += "\n\n**copied here**",
+            Some(false) => text += "\n\n**not copied here**",
+            None => {}
+        }
+        json!({ "contents": { "kind": "markdown", "value": text } })
     }
 
     fn definition(&self, params: &Value) -> Value {
@@ -591,6 +603,49 @@ impl Server {
                 .push(json!({ "range": span_range(&self.text_of(path), &span), "newText": new_name }));
         }
         Ok(json!({ "changes": changes }))
+    }
+
+    /// A `copy` hint before each struct in a variable, field or element that's
+    /// used as a value, like `let s = copy self.span`. Classes move, which is
+    /// what happens without a hint.
+    ///
+    /// Checking stops at an error, so while the file has one the hints of its
+    /// last good check are kept, on the lines that are still the same.
+    fn inlay_hints(&self, params: &Value) -> Value {
+        let Some(path) = uri_path(&params["textDocument"]["uri"]) else { return Value::Null };
+        let Some((analysis, file)) = self.analysis_for(&path) else { return json!([]) };
+        let text = self.text_of(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        let line_text = |line: usize| lines.get(line).copied().unwrap_or("").to_string();
+
+        let has_errors = analysis.errors.iter().any(|e| e.file.as_deref() == Some(path.as_path()));
+        let hints: Vec<Span> = if has_errors {
+            let cache = self.hint_cache.borrow();
+            cache.get(&path).map(|hints| hints.iter()
+                .filter(|(span, line)| line_text(span.line) == *line)
+                .map(|(span, _)| span.clone())
+                .collect()).unwrap_or_default()
+        } else {
+            let mut spans = analysis.index.files[file].copies.clone();
+            spans.sort_by_key(|s| (s.line, s.col));
+            let cached = spans.iter().map(|s| (s.clone(), line_text(s.line))).collect();
+            self.hint_cache.borrow_mut().insert(path.clone(), cached);
+            spans
+        };
+
+        // Only the lines asked for, an editor asks for the part it shows
+        let first = params["range"]["start"]["line"].as_u64().unwrap_or(0) as usize;
+        let last = params["range"]["end"]["line"].as_u64().map(|l| l as usize).unwrap_or(usize::MAX);
+        let hints: Vec<Value> = hints.iter()
+            .filter(|span| span.line >= first && span.line <= last)
+            .map(|span| json!({
+                "position": span_range(&text, span)["start"],
+                "label": "copy",
+                "paddingRight": true,
+                "tooltip": "a struct is copied here, changing the copy leaves the original as it is",
+            }))
+            .collect();
+        json!(hints)
     }
 
     fn document_symbols(&self, params: &Value) -> Value {
@@ -890,7 +945,8 @@ impl Server {
                             let signature = signature_of(&name, &params, return_type);
                             (name, DefKind::Function, signature)
                         }
-                        DeclarationKind::Class { name, .. } => (name.clone(), DefKind::Class, format!("class {}", short_name(&name))),
+                        DeclarationKind::Class { name, is_struct, .. } =>
+                            (name.clone(), DefKind::Class, format!("{} {}", if is_struct { "struct" } else { "class" }, short_name(&name))),
                         DeclarationKind::Enum { name, .. } => (name.clone(), DefKind::Enum, format!("enum {}", short_name(&name))),
                         DeclarationKind::Trait { name, .. } => (name.clone(), DefKind::Trait, format!("trait {}", short_name(&name))),
                         DeclarationKind::Extern(ExternItem::Type { name, .. }) =>
@@ -1056,6 +1112,20 @@ impl Server {
                 "edit": { "changes": { uri.clone(): [insertion(span.line, col_to_utf16(line, span.col), prefix.to_string())] } },
             }));
         }
+        // A fix sema knows, like a `.clone()` where a value was moved
+        for error in &analysis.errors {
+            let error_path = error.file.clone().unwrap_or_else(|| analysis.root.clone());
+            let Some(span) = error.span.as_ref().filter(|s| error_path == path && s.line >= start && s.line <= end) else { continue };
+            let Some((at, fix)) = &error.fix else { continue };
+            let line = text.lines().nth(at.line).unwrap_or("");
+            let title = if at.line == span.line { format!("Add `{}`", fix) } else { format!("Add `{}` on line {}", fix, at.line + 1) };
+            actions.push(json!({
+                "title": title,
+                "kind": "quickfix",
+                "isPreferred": true,
+                "edit": { "changes": { uri.clone(): [insertion(at.line, col_to_utf16(line, at.col), fix.clone())] } },
+            }));
+        }
         json!(actions)
     }
 }
@@ -1201,6 +1271,7 @@ fn scanned_importables(module: &module::Module) -> Vec<Importable> {
             Token::Identifier(name) if depth == 0 => {
                 let kind = match pending.as_slice() {
                     [.., Token::Pub, Token::Class] => Some((DefKind::Class, "class")),
+                    [.., Token::Pub, Token::Struct] => Some((DefKind::Class, "struct")),
                     [.., Token::Pub, Token::Enum] => Some((DefKind::Enum, "enum")),
                     [.., Token::Pub, Token::Trait] => Some((DefKind::Trait, "trait")),
                     [.., Token::Pub, Token::Func] => Some((DefKind::Function, "func")),
@@ -1213,7 +1284,7 @@ fn scanned_importables(module: &module::Module) -> Vec<Importable> {
                 pending.clear();
                 continue;
             }
-            token @ (Token::Pub | Token::Class | Token::Enum | Token::Trait | Token::Func) => {
+            token @ (Token::Pub | Token::Class | Token::Struct | Token::Enum | Token::Trait | Token::Func) => {
                 pending.push(token);
                 continue;
             }
@@ -1302,9 +1373,11 @@ fn item(index: &Index, def: usize) -> Value {
         // A class or trait shows its members
         index.describe(def)
     } else {
-        d.file.filter(|_| !matches!(d.kind, DefKind::Variable | DefKind::Param))
+        let place = d.file.filter(|_| !matches!(d.kind, DefKind::Variable | DefKind::Param))
             .map(|f| format!("*in module `{}`*", index.files[f].name))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // The `///` comment above the declaration
+        [index.docs(def), place].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
     };
     // Written without the module's name, `Lexer` for `lexer::Lexer`
     let name = short_name(&d.name);
@@ -1326,7 +1399,7 @@ fn item(index: &Index, def: usize) -> Value {
 
 const KEYWORDS: &[&str] = &[
     "as", "bind", "break", "class", "Constructor", "continue", "else", "enum", "extern", "false", "for", "func", "if", "impl", "import", "is", "let",
-    "match", "mut", "not", "print", "pub", "return", "self", "trait", "true", "while",
+    "match", "mut", "not", "print", "pub", "return", "self", "struct", "trait", "true", "while",
 ];
 
 const TYPES: &[&str] = &[
