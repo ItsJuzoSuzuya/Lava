@@ -15,6 +15,8 @@ pub class Sema {
   fn_ctx: FunctionCtx = FunctionCtx(Type::Int(32, true)); 
   functions: HashMap<String, SemaFunction> = HashMap();
   classes: HashMap<String, SemaClass> = HashMap();
+  traits: HashMap<String, SemaTrait> = HashMap();
+  impls: HashMap<String, Vector<String>> = HashMap();
 
   current_class: Option<String> = None;
   init_params: Option<Vector<FuncArg>> = None;
@@ -33,13 +35,14 @@ pub class Sema {
 
   func declare_decl(mut &self, decl: &Declaration) {
     match decl.ty {
-      DeclarationType::Function(args,_,return_ty) => {
-        if self.functions.get(decl.name) is Some {
-          self.error(SemanticError::DeclarationExistsAlready("function", decl.name, decl.span));
+      DeclarationType::Function(args, _, return_ty, _) => {
+        let name = decl.full_name();
+        if self.functions.get(name) is Some {
+          self.error(SemanticError::DeclarationExistsAlready("function", name, decl.span));
           return;
         }
         let ty = return_ty is Some(ty) ? ty.type : Type::Void;
-        self.functions.set(decl.name, SemaFunction(ty, args.map((a) => a.type.type), decl.vis))
+        self.functions.set(name, SemaFunction(ty, args.map((a) => a.type.type), decl.vis))
       }
       DeclarationType::Class(fields, methods) => {
         if self.classes.get(decl.name) is Some {
@@ -58,6 +61,45 @@ pub class Sema {
           return;
         }
         self.functions.set(decl.name, SemaFunction(Type::Class(cls), args.map((a) => a.type.type), decl.vis))
+      }
+      DeclarationType::Trait(methods) => {
+        if self.traits.get(decl.name) is Some {
+          self.error(SemanticError::DeclarationExistsAlready("trait", decl.name, decl.span));
+          return;
+        }
+        // Its methods aren't functions of their own, each impl declares them
+        self.traits.set(decl.name, SemaTrait(methods));
+      }
+      DeclarationType::Impl(trait_name, target, methods) => {
+        let tn = trait_name.to_string();
+        if self.traits.get(tn) is None {
+          self.unknown_trait(tn, trait_name.span);
+          return;
+        }
+
+        let t = target.type.to_string();
+        if self.classes.get(t) is None {
+          self.unknown_class(t, target.span);
+          return;
+        }
+
+        if self.impls.get(t) is Some(existing) && existing.contains(tn) {
+          self.duplicate_impl(tn, t, trait_name.span);
+          return;
+        }
+
+        mut traits = (self.impls.get(t) ?? Vector<String>()).clone();
+        traits.push(tn);
+        self.impls.set(t, traits);
+
+        for method in methods {
+          if self.functions.get(method.full_name()) is Some {
+            self.duplicate_method(method.full_name(), method.span);
+            continue;
+          }
+          self.declare_decl(method);
+        }
+
       }
     }
      
@@ -208,7 +250,9 @@ pub class Sema {
 
   func check_decl(mut &self, mut decl: &Declaration) {
     match decl.ty {
-      DeclarationType::Function(args, body, return_ty) => {
+      DeclarationType::Function(args, block, return_ty, _) => {
+        // A trait method without a body has nothing to check
+        mut body = block ?? return;
         let fn_ty = return_ty is Some(ty) ? ty.type : Type::Void;
 
         let outer = self.fn_ctx;
@@ -270,19 +314,50 @@ pub class Sema {
 
         args.for_each((a) => self.scope().variables.set(a.name, SemaVariable(a.type.type, false)));
 
-        self.check(block.stmts);
-        if block.value is Some(value)
+
+        mut body = block ?? return;
+        self.check(body.stmts);
+        if body.value is Some(value)
           self.check_expr(value);
         self.fn_ctx = outer;
+      }
+      DeclarationType::Trait(methods) => {
+        for m in methods {
+          self.check_decl(m);
+        }
+      }
+      DeclarationType::Impl(trait_name, target, methods) => {
+        let tn = trait_name.to_string();
+        if self.traits.get(tn) is None {
+          self.unknown_trait(tn, trait_name.span);
+          return;
+        }
+
+        let t = target.type.to_string();
+        if self.classes.get(t) is None {
+          self.unknown_class(t, trait_name.span);
+          return;
+        }
+
+        if self.impls.get(tn) is Some(imp) && imp.find((i) => i == t) is Some {
+          self.error(SemanticError::DuplicateImpl(tn, t, trait_name.span));
+          return;
+        }
+
+        for m in methods {
+          self.check_decl(m);
+        }
       }
     }
   }
 
   func check_decl_ty(mut &self, mut ty: &DeclarationType) {
     match ty {
-      DeclarationType::Function(args, _, return_ty) => {
+      DeclarationType::Function(args, _, return_ty, _) => {
         for arg in args {
-          self.check_type(arg.type);
+          // Its type comes from the parser, `&Self` in a trait
+          if arg.name != "self"
+            self.check_type(arg.type);
         }
 
         if return_ty is Some(ty)
@@ -300,6 +375,16 @@ pub class Sema {
         for arg in args {
           self.check_type(arg.type);
         } 
+      }
+      DeclarationType::Trait(methods) => {
+        for m in methods {
+          self.check_decl_ty(m.ty);
+        }
+      }
+      DeclarationType::Impl(_, _, methods) => {
+        for m in methods {
+          self.check_decl_ty(m.ty);
+        }
       }
     }
   }
@@ -522,6 +607,18 @@ pub class Sema {
     self.error(SemanticError::UnknownClass(class_ty, span));
   }
 
+  func unknown_trait(mut &self, name: String, span: Span) {
+    self.error(SemanticError::UnknownTrait(name, span));
+  }
+
+  func duplicate_impl(mut &self, trait_name: String, ty: String, span: Span) {
+    self.error(SemanticError::DuplicateImpl(trait_name, ty, span));
+  }
+
+  func duplicate_method(mut &self, method: String, span: Span) {
+    self.error(SemanticError::DuplicateMethod(method, span));
+  }
+
   // Checks `expr`, which has to have the type `expected`, like the value of `let x: uint8 = ...`
   func check_as(mut &self, mut expr: &Expression, expected: Type, context: String) {
     self.check_expr(expr, expected);
@@ -561,6 +658,10 @@ pub class SemaFunction {
 
 pub class SemaClass {
   pub fields: Vector<Field>;
+}
+
+pub class SemaTrait {
+  pub methods: &Vector<Declaration>;
 }
 
 pub class SemaFunctionCall {

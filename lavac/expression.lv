@@ -21,7 +21,7 @@ pub class Expression {
       ExprKind::Array(values) => {
         mut llvm_values = Vector<Value>();
         for val in values {
-          llvm_values.push(val.codegen(ctx) ?? return None);
+          llvm_values.push(val.codegen(ctx) ?? ctx.bug("expected a value", val.span));
         }
         return ctx.builder.build_array(self.ty.to_llvm(ctx), llvm_values);
       }
@@ -34,11 +34,11 @@ pub class Expression {
       }
       ExprKind::IntLiteral(val) => match self.ty {
         Type::Int(bits, _) => return ctx.context.int_type(bits).const_int(val as uint64, true)
-        _ => return None
+        _ => ctx.bug("an integer literal of type '" + self.ty.to_string() + "'", self.span)
       },
       ExprKind::NewBuffer(size) => match self.ty {
         Type::Buffer(inner) => {
-          let count = size.codegen_value(ctx) ?? return None;
+          let count = size.codegen_value(ctx) ?? ctx.bug("the size of the Buffer has no value", size.span);
           let memory = ctx.builder.build_array_malloc(inner.to_llvm(ctx), count);
 
           let buffer = ctx.build_struct(self.ty.to_llvm(ctx));
@@ -46,23 +46,23 @@ pub class Expression {
           ctx.builder.build_insertvalue(buffer, count, 1);
           return buffer;
         }
-        _ => return None
+        _ => ctx.bug("a new Buffer of type '" + self.ty.to_string() + "'", self.span)
       }
       ExprKind::NewShared(expr) => {
-        let value = expr.get().codegen(ctx) ?? return None;
+        let value = expr.get().codegen(ctx) ?? ctx.bug("the value for 'shared' has no value", self.span);
         return ctx.new_shared(value);
       }
       ExprKind::StringLiteral(string) => {
         let buffer_ty = type::Type::Buffer(shared(type::Type::Char)).to_llvm(ctx);
         let buffer = ctx.build_struct(buffer_ty);
         let count = ctx.context.int_type(64).const_int(string.len() as uint64, false);
-        let cls = ctx.call_fn("String", &[buffer, count]);
+        let cls = ctx.call_fn("String", &[buffer, count], self.span);
         return cls;
       }
 
       ExprKind::BinaryExpr(lhs, op, rhs) => {
-        let l = lhs.codegen(ctx) ?? return None;
-        let r = rhs.codegen(ctx) ?? return None;
+        let l = lhs.codegen(ctx) ?? ctx.bug("the left operand has no value", lhs.span);
+        let r = rhs.codegen(ctx) ?? ctx.bug("the right operand has no value", rhs.span);
         let signed = lhs.ty is Type::Int(_, true);
         return match op {
           BinaryOp::Add   => ctx.builder.build_add(l, r, "add"),
@@ -81,7 +81,7 @@ pub class Expression {
       ExprKind::UnaryExpr(op, expr) => {
         if op is UnaryOp::Ref && expr.kind is ExprKind::Identifier(name) 
           return ctx.variable_address(name);
-        let val = expr.codegen(ctx) ?? return None;
+        let val = expr.codegen(ctx) ?? ctx.bug("the operand has no value", expr.span);
         return match op {
           UnaryOp::Bang => ctx.builder.build_not(val, "not")
           UnaryOp::Negation => ctx.builder.build_neg(val, "neg"),
@@ -96,7 +96,7 @@ pub class Expression {
         let else_bb = ctx.context.append_basic_block(current_func, "else");
         let merge_bb = ctx.context.append_basic_block(current_func, "if_end");
 
-        let condition = condition.codegen(ctx) ?? return None;
+        let condition = condition.codegen(ctx) ?? ctx.bug("the condition has no value", condition.span);
         ctx.builder.build_conditional_branch(condition, then_bb, else_bb);
 
         ctx.builder.position_at_end(then_bb);
@@ -127,37 +127,37 @@ pub class Expression {
       },
 
       ExprKind::Identifier(name) => {
-        return ctx.load_variable(name) ?? return None;
+        return ctx.load_variable(name) ?? ctx.bug("there's no variable '" + name + "'", self.span);
       },
       ExprKind::FunctionCall(method, receiver, args) => {
         mut values = Vector<Value>();
         if receiver is Some(rec) {
           if rec.kind is ExprKind::Identifier(name) && rec.ty is not Type::Ref
-            values.push(ctx.variable_address(name) ?? return None);
+            values.push(ctx.variable_address(name) ?? ctx.bug("there's no variable '" + name + "'", rec.span));
           else
-            values.push(rec.codegen_value(ctx) ?? return None);
-        } 
+            values.push(rec.codegen_value(ctx) ?? ctx.bug("the receiver has no value", rec.span));
+        }
 
         for arg in args {
-          values.push(arg.codegen_value(ctx) ?? return None);
+          values.push(arg.codegen_value(ctx) ?? ctx.bug("the argument has no value", arg.span));
         }
-        return ctx.call_fn(method, &values);
+        return ctx.call_fn(method, &values, self.span);
       }
       ExprKind::FieldAccess(field, struct_ref) => {
         if struct_ref.kind is ExprKind::Identifier(name) && name == "init" 
           return ctx.load_variable(field);
 
-        let value = struct_ref.codegen_value(ctx) ?? return None;
+        let value = struct_ref.codegen_value(ctx) ?? ctx.bug("the object of the field access has no value", struct_ref.span);
         if struct_ref.ty is Type::Ref(inner) {
-          let index = ctx.field_index(field, inner.to_string()) ?? return None;
+          let index = ctx.field_index(field, inner.to_string()) ?? ctx.bug("'" + inner.to_string() + "' has no field '" + field + "'", self.span);
           let address = ctx.builder.build_struct_gep(inner.to_llvm(ctx), value, index as uint32);
           return ctx.builder.build_load(self.ty.to_llvm(ctx), address, "rfield");
         }
-        let index = ctx.field_index(field, struct_ref.ty.to_string()) ?? return None;
+        let index = ctx.field_index(field, struct_ref.ty.to_string()) ?? ctx.bug("'" + struct_ref.ty.to_string() + "' has no field '" + field + "'", self.span);
         return ctx.builder.extract_value(value, index as uint32);
       }
 
-      ExprKind::Error => return None,
+      ExprKind::Error => ctx.bug("an expression that failed to parse", self.span),
     }
     return None;
   }
@@ -180,7 +180,7 @@ pub class Expression {
       Type::Int(bits, signed) => args.push(bits < 32 
         ? ctx.builder.build_int_extend(value, ctx.context.int_type(32), signed, "widened")
         : value
-      )
+      ),
       _ => panic("internal error: can't print '" + ty.to_string() + "', sema should have caught it")
     }
   }

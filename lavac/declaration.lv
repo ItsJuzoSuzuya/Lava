@@ -6,21 +6,30 @@ import span;
 import codegen;
 import codegen_ctx;
 import llvm;
+import token;
 
 pub class Declaration {
   pub ty: DeclarationType;
   pub name: String;
   pub span: Span;
   pub vis: Visibility;
+
+  /// The name it's declared and called by: a method's has its type before it,
+  /// `Point::show`. A free function's and a trait method's are just theirs
+  pub func full_name(&self) -> String {
+    if self.ty is DeclarationType::Function(_, _, _, Some(parent)) && parent != "Self"
+      return parent + "::" + self.name;
+    return self.name.clone();
+  }
 }
 
 impl Codegen for Declaration {
   pub func codegen(&self, mut ctx: &CodegenContext) -> Option<Value> {
     match self.ty {
-      DeclarationType::Function(params, _, return_ty) => {
+      DeclarationType::Function(params, _, return_ty, _) => {
         let ps = params.map((p) => p.type.type.to_llvm(ctx));
         let fn_ty = return_ty is Some(ty) ? ty.type.to_llvm(ctx).as_fn_type(ps, false) : type::Type::Void.to_llvm(ctx).as_fn_type(ps, false);
-        return ctx.module.add_function(self.name, fn_ty, Linkage::External);
+        return ctx.module.add_function(self.full_name(), fn_ty, Linkage::External);
       },
       DeclarationType::Class(fields, methods) => {
         let fs = fields.map((f) => f.type.type.to_llvm(ctx));
@@ -33,16 +42,18 @@ impl Codegen for Declaration {
         let fn_ty = type::Type::Class(cls).to_llvm(ctx).as_fn_type(ps, false);
         return ctx.module.add_function(self.name, fn_ty, Linkage::External);
       }
+      DeclarationType::Trait => return None
+      DeclarationType::Impl(_, _, methods) => {
+        for m in methods {
+          m.codegen(ctx);
+        }
+        return None;
+      }
     }
   }
 }
 
 pub enum DeclarationType {
-  Function => {
-    args: Vector<FuncArg>,
-    block: Block,
-    return_ty: Option<TypeName>,
-  }
   Class => {
     fields: Vector<Field>,
     methods: Vector<Declaration>
@@ -50,7 +61,23 @@ pub enum DeclarationType {
   Construct => {
     cls: String,
     args: Vector<FuncArg>,
-    block: Block 
+    block: Option<Block>
+  }
+  /// `block` is `None` for a trait method without a body.
+  /// `parent` is the type a method belongs to, `Self` in a trait
+  Function => {
+    args: Vector<FuncArg>,
+    block: Option<Block>,
+    return_ty: Option<TypeName>,
+    parent: Option<String>,
+  }
+  Trait => {
+    methods: Vector<Declaration>
+  }
+  Impl => {
+    trait_name: Token,
+    target: TypeName,
+    methods: Vector<Declaration> 
   }
 }
 

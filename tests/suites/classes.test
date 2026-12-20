@@ -1292,6 +1292,83 @@ cd
 two
 outer
 
+=== a borrow that's gone right away doesn't keep its variable from moving
+import std::option::{Option};
+func pick(text: &String) -> Option<&String> {
+  return Some(text);
+}
+func consume(text: String) {
+  print(text);
+}
+// Kept in a variable: `text` has to stay
+func kept() {
+  let text = "a" + "b";
+  let picked = pick(&text);
+  consume(text);
+  if picked is Some(p)
+    print(p);
+}
+// The binding is stored somewhere else: `text` has to stay
+func stored() {
+  let text = "c" + "d";
+  mut keep: Option<&String> = None;
+  if pick(&text) is Some(p) {
+    keep = Some(p);
+  }
+  consume(text);
+  if keep is Some(k)
+    print(k);
+}
+// Only looked at: `text` moves after the if
+func looked_at() {
+  let text = "e" + "f";
+  if pick(&text) is Some(p) && p.len() > 1 {
+    print(p);
+  }
+  consume(text);
+}
+// Moved while the binding is still used: `text` has to stay
+func inside() {
+  let text = "g" + "h";
+  if pick(&text) is Some(p) {
+    consume(text);
+    print(p);
+  }
+}
+// Gone after the statement: `text` moves
+func temporary() {
+  let text = "i" + "j";
+  let copied = (pick(&text) ?? "none").clone();
+  consume(text);
+  print(copied);
+}
+// Without a name: `text` moves
+func checked() {
+  let text = "k" + "l";
+  if pick(&text) is None {
+    return;
+  }
+  consume(text);
+}
+kept();
+stored();
+looked_at();
+inside();
+temporary();
+checked();
+--- output
+ab
+ab
+cd
+cd
+ef
+ef
+gh
+gh
+ij
+ij
+kl
+
 === a matched variable moves only once its bindings are done
 enum Kind {
   Name => String,
@@ -1371,3 +1448,41 @@ struct Pair<A, B> {
 let p = Pair(1, Vector<int32>());
 --- error
 which moves. Make 'Pair' a class
+
+=== ?? on something borrowed gives a reference to what's in it
+import std::option::{Option};
+import std::vector::{Vector};
+class Block {
+  pub stmts: Vector<String>;
+}
+class Decl {
+  pub name: String;
+  pub block: Option<Block>;
+}
+func size(decl: &Decl) -> uint64 {
+  let body = decl.block ?? return 0;
+  return body.stmts.len();
+}
+func size_or(decl: &Decl, fallback: &Block) -> uint64 {
+  let body = decl.block ?? fallback;
+  return body.stmts.len();
+}
+func name_of(decl: &Decl) -> String {
+  let body = decl.block ?? panic("no body");
+  return decl.name + ": " + body.stmts.len().to_string();
+}
+mut stmts = Vector<String>();
+stmts.push("a");
+stmts.push("b");
+let full = Decl("full", Some(Block(stmts)));
+let empty = Decl("empty", None);
+let fallback = Block(Vector<String>());
+print(size(&full));
+print(size(&empty));
+print(size_or(&empty, &fallback));
+print(name_of(&full));
+--- output
+2
+0
+0
+full: 2

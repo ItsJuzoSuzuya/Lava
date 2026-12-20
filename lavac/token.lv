@@ -1,5 +1,5 @@
 import span;
-import std::string::{char_to_string, float_to_string, int_to_string};
+import std::string::{Print, char_to_string, float_to_string, int_to_string};
 pub enum TokenKind {
   BoolTy,
   BufferTy,
@@ -246,8 +246,10 @@ pub struct Token {
   pub func is_eof(&self) -> bool {
     return self.kind == TokenKind::EOF;
   }
+}
 
-  pub func as_string(&self) -> String {
+impl Print for Token {
+  func to_string(&self) -> String {
     return self.kind.to_string();
   }
 }

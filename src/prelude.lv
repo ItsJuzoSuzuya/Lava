@@ -17,7 +17,7 @@
 // and `length` to print a string or pass it to C.
 //
 // More about strings, like `split`, `trim` and `int_to_string`, is in `std::string`.
-pub class String {
+pub struct String {
   bytes: Shared<Buffer<char>> = shared(bytes);
   start: uint64 = 0;
   length: uint64 = length;
@@ -139,7 +139,7 @@ pub trait AddAssign<Rhs> {
 // --- Stopping ---
 
 // Prints `error: ` and `message`, then stops the program with exit code 1.
-pub func panic(message: String) {
+pub func panic(message: String) -> exit {
   c_printf("error: %s\n", message);
   c_exit(1);
 }
@@ -155,4 +155,4 @@ func decimal(value: uint64) -> String {
 
 extern "printf" func c_printf(format: String, ..) -> int32;
 extern "snprintf" func c_snprintf(into: &Buffer<char>, size: uint64, format: String, ..) -> int32;
-extern "exit" func c_exit(code: int32);
+extern "exit" func c_exit(code: int32) -> exit;

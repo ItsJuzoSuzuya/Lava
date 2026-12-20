@@ -113,21 +113,10 @@ func print_errors(diagnostics: &Vector<Diagnostic>, sources: &HashMap<Path, Stri
   for diagnostic in diagnostics {
     match diagnostic.location {
       Some(location) => {
-        let desc = location.to_string() + ": " + diagnostic.error.message();
-        print(desc);
-
-        if sources.get(location.file) is Some(source) {
-          let lines = source.split('\n');
-          let line_text = lines.at(location.span.line - 1) ?? "";
-          let number = location.span.line.to_string();
-          print("  " + number + " | " + line_text);
-          print("  " + " ".repeat(number.len()) + " | " + " ".repeat(location.span.col - 1) + "^".repeat(location.span.len));
-        } else   
-          panic("internal error: no source for '" + location.file.to_string() + "', but an error points into it");
+        let source = sources.get(location.file) ?? panic("internal error: no source for '" + location.file.to_string() + "', but an error points into it");
+        diagnostic.report(source);
       }
-      None => {
-        print("error: " + diagnostic.error.message());
-      }
+      None => diagnostic.report(""),
     }
   }
 

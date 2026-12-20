@@ -17,11 +17,15 @@
 //!
 //! Only variables that are safe to move are considered: nothing may look into
 //! them through a reference, since without the copy the value could be freed
-//! under it.
+//! under it. A reference that's provably gone soon doesn't count: one only
+//! looked at in its statement, like `map.get(key) is None`, see
+//! [`Resolver::temporary`], or bound by an `is` in an `if` condition and only
+//! looked at there, which keeps the variable just while it's used, see
+//! [`Resolver::pinning`]. Anything else keeps it from moving at all.
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{expression::{Block, Expr, ExprKind, Pattern}, sema::COPY, span::Span, statement::{Stmt, StmtKind}, r#type::Type};
+use crate::{expression::{Block, Expr, ExprKind, Pattern}, sema::COPY, span::Span, statement::{Stmt, StmtKind}, token::Token, r#type::Type};
 
 /// A variable of the function, numbered in the order it's declared.
 type Var = usize;
@@ -51,6 +55,9 @@ pub fn move_last_uses(body: &mut [Stmt], params: &[(String, Type)], holds_ref: &
         excluded: HashSet::new(),
         assigned: HashSet::new(),
         roots: HashMap::new(),
+        temporary: HashSet::new(),
+        pinning: HashSet::new(),
+        pins: HashMap::new(),
         lambda_starts: Vec::new(),
         holds_ref,
     };
@@ -67,7 +74,7 @@ pub fn move_last_uses(body: &mut [Stmt], params: &[(String, Type)], holds_ref: &
     }
     let candidates = unread.difference(&resolver.assigned).copied().collect();
 
-    let vars = Vars { uses: resolver.uses, decls: resolver.decls, roots: resolver.roots };
+    let vars = Vars { uses: resolver.uses, decls: resolver.decls, roots: resolver.roots, pins: resolver.pins };
     let mut walk = Backwards { vars: &vars, candidates, unread, loops: Vec::new(), last_uses: Vec::new() };
     walk.stmts(body, &mut HashSet::new());
     walk.last_uses
@@ -82,6 +89,10 @@ struct Vars {
     /// The variable each binding of a `match`, `is` or `bind` looks into, like
     /// `token` for `name` in `match token.kind { Identifier(name) => ... }`.
     roots: HashMap<Var, Var>,
+    /// The variables a binding may point into because of a borrow, like `key`
+    /// for `entry` in `if map.get(key) is Some(entry)`. They stay while it's
+    /// used, see [`Resolver::pinning`].
+    pins: HashMap<Var, Vec<Var>>,
 }
 
 impl Vars {
@@ -96,6 +107,7 @@ impl Vars {
     /// the value it's in has to stay.
     fn mark_live(&self, mut var: Var, live: &mut HashSet<Var>) {
         live.insert(var);
+        live.extend(self.pins.get(&var).into_iter().flatten().copied());
         while let Some(&root) = self.roots.get(&var) {
             live.insert(root);
             var = root;
@@ -174,6 +186,15 @@ struct Resolver<'a> {
     /// their last uses still aren't copies anyone can tell apart.
     assigned: HashSet<Var>,
     roots: HashMap<Var, Var>,
+    /// Calls giving a reference that's gone right away, so what they borrow
+    /// isn't excluded: in `map.get(key) is None` nothing keeps the reference.
+    temporary: HashSet<*const Expr>,
+    /// The `is` of an `if` condition whose bindings point into a temporary
+    /// call's result and are only looked at, like `entry` in
+    /// `if map.get(key) is Some(entry) && entry.len() > 2 { ... }`. What the
+    /// call borrows stays while they're used, see [`Vars::pins`].
+    pinning: HashSet<*const Expr>,
+    pins: HashMap<Var, Vec<Var>>,
     /// For each lambda being resolved, the first variable declared in it.
     lambda_starts: Vec<Var>,
     holds_ref: &'a dyn Fn(&Type) -> bool,
@@ -223,6 +244,82 @@ impl Resolver<'_> {
         }
     }
 
+    /// Whether `expr` is a call whose result can point into what it borrows,
+    /// and whose reference can only end up in that result: no other argument
+    /// can hold a reference, which the call could give it to.
+    fn borrows_into_result(&self, expr: &Expr) -> bool {
+        let ExprKind::FunctionCall { params, receiver, .. } = &expr.kind else { return false };
+        let holding = receiver.as_deref().into_iter().chain(params).filter(|arg| (self.holds_ref)(&arg.ty)).count();
+        (self.holds_ref)(&expr.ty) && holding <= 1
+    }
+
+    /// Adds the calls in `expr`, a statement's value, whose reference is gone by
+    /// the end of the statement to [`Resolver::temporary`]. `kept` tells if
+    /// what `expr` gives is kept, like the value of a `let` that can hold a
+    /// reference. In `(map.get(key) ?? fallback).clone()` the result of `get`
+    /// only goes into `clone`, which gives a value without one.
+    fn mark_temporaries(&mut self, expr: &Expr, kept: bool) {
+        let holds = |e: &Expr| (self.holds_ref)(&e.ty);
+        match &expr.kind {
+            ExprKind::FunctionCall { params, receiver, .. } => {
+                let args: Vec<&Expr> = receiver.as_deref().into_iter().chain(params).collect();
+                // The call could give it to another argument that can hold a reference
+                let shared = args.iter().filter(|arg| holds(arg)).count() > 1;
+                if holds(expr) && !kept && !shared {
+                    self.temporary.insert(expr as *const Expr);
+                }
+                for arg in args {
+                    let kept = holds(arg) && (kept || shared);
+                    self.mark_temporaries(arg, kept);
+                }
+            }
+            // The arms' names look into the value, it's kept unless they're only looked at.
+            // The value of an arm is the match's
+            ExprKind::Match { scrutinee, arms } => {
+                let looked_at = arms.iter().all(|arm| {
+                    let mut names = Vec::new();
+                    pattern_names(&arm.pattern, &mut names);
+                    names.iter().all(|name| LookedAt { name, holds_ref: self.holds_ref, captured: false }.block(&arm.block, kept))
+                });
+                self.mark_temporaries(scrutinee, holds(scrutinee) && (kept || !looked_at));
+                for arm in arms {
+                    if let Some(value) = &arm.block.value {
+                        self.mark_temporaries(value, holds(value) && kept);
+                    }
+                }
+            }
+            ExprKind::If { condition, then_block, else_block } => {
+                self.mark_temporaries(condition, false);
+                for block in std::iter::once(then_block).chain(else_block) {
+                    if let Some(value) = &block.value {
+                        self.mark_temporaries(value, holds(value) && kept);
+                    }
+                }
+            }
+            // Its names are seen after it, see the `if` in `Resolver::expr`
+            ExprKind::Is { .. } | ExprKind::Lambda { .. } | ExprKind::Leave(_) => {}
+            ExprKind::Assignment { lhs, rhs } => {
+                self.mark_temporaries(lhs, false);
+                self.mark_temporaries(rhs, holds(rhs));
+            }
+            _ => {
+                let mut parts = Vec::new();
+                for_each_child(expr, &mut |child| parts.push(child));
+                for part in parts {
+                    self.mark_temporaries(part, holds(part) && kept);
+                }
+            }
+        }
+    }
+
+    /// The variables the arguments of the call `expr` start at, what its result may point into.
+    fn borrowed_by(&self, expr: &Expr) -> Vec<Var> {
+        let ExprKind::FunctionCall { params, receiver, .. } = &expr.kind else { return Vec::new() };
+        receiver.as_deref().into_iter().chain(params)
+            .filter_map(|arg| root(arg).and_then(|name| self.lookup(name)))
+            .collect()
+    }
+
     fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
         self.scopes.push(HashMap::new());
         f(self);
@@ -246,9 +343,17 @@ impl Resolver<'_> {
 
     fn stmt(&mut self, stmt: &Stmt) {
         match &stmt.kind {
-            StmtKind::Expression(expr) | StmtKind::Return(expr) | StmtKind::Import(expr) => self.expr(expr),
+            StmtKind::Expression(expr) => {
+                self.mark_temporaries(expr, false);
+                self.expr(expr);
+            }
+            StmtKind::Return(expr) | StmtKind::Import(expr) => {
+                self.mark_temporaries(expr, (self.holds_ref)(&expr.ty));
+                self.expr(expr);
+            }
             // The value can't see the variable it gives, it may see one of the same name
             StmtKind::Instantiation { name, value, .. } => {
+                self.mark_temporaries(value, (self.holds_ref)(&value.ty));
                 self.expr(value);
                 let var = self.declare(name);
                 self.decls.insert(key(&stmt.span, name), var);
@@ -318,10 +423,41 @@ impl Resolver<'_> {
             }
             // Its names are seen after it, like in the body of `if x is Some(v)`
             ExprKind::Is { value, pattern } => {
+                let mut names = Vec::new();
+                pattern_names(pattern, &mut names);
+                let pinning = self.pinning.contains(&(expr as *const Expr));
+                // Without names the reference is gone once it's looked at
+                if (names.is_empty() || pinning) && self.borrows_into_result(value) {
+                    self.temporary.insert(&**value as *const Expr);
+                }
                 self.expr(value);
+                let first = self.next;
                 self.bindings(pattern, value);
+                if pinning {
+                    let borrowed = self.borrowed_by(value);
+                    for var in first..self.next {
+                        self.pins.insert(var, borrowed.clone());
+                    }
+                }
             }
             ExprKind::If { condition, then_block, else_block } => {
+                // The names of an `is` in the condition exist in the rest of it and the
+                // then branch only. Only looked at there, they keep what the call borrows
+                // just while they're used
+                let mut checks = Vec::new();
+                and_operands(condition, &mut checks);
+                for check in checks {
+                    let ExprKind::Is { value, pattern } = &check.kind else { continue };
+                    let mut names = Vec::new();
+                    pattern_names(&**pattern, &mut names);
+                    let looked_at = names.iter().all(|name| {
+                        let only = LookedAt { name, holds_ref: self.holds_ref, captured: false };
+                        only.expr(condition, false) && only.block(then_block, false)
+                    });
+                    if !names.is_empty() && looked_at && self.borrows_into_result(&**value) {
+                        self.pinning.insert(check as *const Expr);
+                    }
+                }
                 self.expr(condition);
                 self.block(then_block);
                 if let Some(else_block) = else_block {
@@ -345,18 +481,21 @@ impl Resolver<'_> {
                 });
                 self.lambda_starts.pop();
             }
-            // A result that can point somewhere may point into what the call got
+            // A result that can point somewhere may point into what the call got. Unless
+            // that result is gone right away, see `Resolver::temporary`
             ExprKind::FunctionCall { params, receiver, .. } => {
-                if (self.holds_ref)(&expr.ty) {
+                let temporary = self.temporary.contains(&(expr as *const Expr));
+                if (self.holds_ref)(&expr.ty) && !temporary {
                     for arg in params.iter().chain(receiver.as_deref()) {
                         self.exclude_root(arg);
                     }
                 }
-                if let Some(receiver) = receiver {
-                    self.expr(receiver);
-                }
-                for param in params {
-                    self.expr(param);
+                for arg in receiver.as_deref().into_iter().chain(params) {
+                    match &arg.kind {
+                        // The reference the call gets ends with its result
+                        ExprKind::Ref(inner) | ExprKind::SliceOf(inner) if temporary => self.expr(inner),
+                        _ => self.expr(arg),
+                    }
                 }
             }
             ExprKind::Leave(stmt) => self.stmt(stmt),
@@ -729,5 +868,93 @@ fn pattern_names(pattern: &Pattern, names: &mut Vec<String>) {
                 pattern_names(pattern, names);
             }
         }
+    }
+}
+
+/// Adds the parts of `condition` joined by `&&` to `found`, or `condition` itself.
+fn and_operands<'a>(condition: &'a Expr, found: &mut Vec<&'a Expr>) {
+    match &condition.kind {
+        ExprKind::BinaryExpr { lhs, op: Token::AndAnd, rhs } => {
+            and_operands(lhs, found);
+            and_operands(rhs, found);
+        }
+        _ => found.push(condition),
+    }
+}
+
+/// Whether the variable `name` is only looked at: nothing keeps what it holds,
+/// so a reference in it is gone after its last use. It may be read, compared or
+/// called, but not stored in a variable, field or collection, returned, given
+/// to a call along with something else that can hold a reference, or used by a
+/// lambda. A value that can't hold a reference, like the `bool` of
+/// `entry.contains(x)`, keeps none.
+struct LookedAt<'a> {
+    name: &'a str,
+    holds_ref: &'a dyn Fn(&Type) -> bool,
+    /// Inside a lambda, which may keep anything it uses.
+    captured: bool,
+}
+
+impl LookedAt<'_> {
+    /// For `expr`, whose value is `kept` if what it's used for keeps it.
+    fn expr(&self, expr: &Expr, kept: bool) -> bool {
+        let kept = self.captured || kept;
+        // The parts of `expr` are kept if they can hold a reference and `expr` is kept
+        let part = |part: &Expr, kept: bool| self.expr(part, (self.holds_ref)(&part.ty) && kept);
+        match &expr.kind {
+            ExprKind::Identifier(name) => name != self.name || !kept,
+            // The pattern's names look into the value
+            ExprKind::Is { value, pattern } => {
+                let mut names = Vec::new();
+                pattern_names(pattern, &mut names);
+                part(value, kept || !names.is_empty())
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let binds = arms.iter().any(|arm| {
+                    let mut names = Vec::new();
+                    pattern_names(&arm.pattern, &mut names);
+                    !names.is_empty()
+                });
+                part(scrutinee, kept || binds) && arms.iter().all(|arm| self.block(&arm.block, kept))
+            }
+            ExprKind::If { condition, then_block, else_block } => {
+                self.expr(condition, false) && self.block(then_block, kept)
+                    && else_block.as_ref().is_none_or(|block| self.block(block, kept))
+            }
+            // A call could give it to another argument that holds a reference
+            ExprKind::FunctionCall { params, receiver, .. } => {
+                let args: Vec<&Expr> = receiver.as_deref().into_iter().chain(params).collect();
+                let shared = args.iter().filter(|arg| (self.holds_ref)(&arg.ty)).count() > 1;
+                args.into_iter().all(|arg| part(arg, kept || shared))
+            }
+            // What's assigned is kept where it goes
+            ExprKind::Assignment { lhs, rhs } => self.expr(lhs, false) && part(rhs, true),
+            ExprKind::Lambda { body, .. } => LookedAt { captured: true, ..*self }.block(body, true),
+            ExprKind::Leave(stmt) => self.stmts(std::slice::from_ref(stmt.as_ref())),
+            _ => {
+                let mut all = true;
+                for_each_child(expr, &mut |child| all &= part(child, kept));
+                all
+            }
+        }
+    }
+
+    fn block(&self, block: &Block, kept: bool) -> bool {
+        self.stmts(&block.stmts) && block.value.as_deref().is_none_or(|value| self.expr(value, kept))
+    }
+
+    fn stmts(&self, stmts: &[Stmt]) -> bool {
+        let kept = |value: &Expr| (self.holds_ref)(&value.ty);
+        stmts.iter().all(|stmt| match &stmt.kind {
+            StmtKind::Expression(expr) => self.expr(expr, false),
+            StmtKind::Return(value) | StmtKind::Instantiation { value, .. } | StmtKind::Destructure { value, .. } => {
+                self.expr(value, kept(value))
+            }
+            StmtKind::Bind { value, otherwise, .. } => {
+                self.expr(value, true) && otherwise.as_ref().is_none_or(|block| self.block(block, false))
+            }
+            StmtKind::While { condition, body } => self.expr(condition, false) && self.stmts(body),
+            StmtKind::Import(_) | StmtKind::Declaration(_) | StmtKind::Break | StmtKind::Continue => true,
+        })
     }
 }

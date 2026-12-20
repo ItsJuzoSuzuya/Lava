@@ -509,6 +509,8 @@ pub struct Sema {
     source: Rc<str>,
     /// `extern func`s by mangled name, the C functions they call.
     externs: HashMap<String, Extern>,
+    /// The free functions returning `exit`, which never come back, like `panic`.
+    leaving: HashSet<String>,
     /// Names of the `extern type`s, see [`Type::Handle`].
     handles: HashSet<String>,
     /// The extern type each one with `extern type Name: Base` is a kind of.
@@ -617,7 +619,7 @@ impl Sema {
             globals: HashSet::new(), used_globals: RefCell::new(HashSet::new()), in_lambda: false, in_ref_lambda: false, next_lambda_by_ref: false,
             pattern_owner: Owner::Temporary, mutable_loops: HashSet::new(), is_bindings: Vec::new(), known: HashMap::new(), known_used: HashSet::new(), known_lost: HashSet::new(), keep_is_bindings: false, borrowing: false, field_object: false,
             source: Rc::from(""), module: String::new(), current_return_type: None, oversized_literals: HashMap::new(), loop_depth: 0,
-            externs: HashMap::new(), handles: HashSet::new(), handle_bases: HashMap::new(), method_target: None, method_target_used: Cell::new(false), operator_method: None, imported_modules: Vec::new(), module_names: HashMap::new(), plain_names: HashMap::new(), ambiguous: HashMap::new(), aliases: HashMap::new(), imported_items: Vec::new(),
+            externs: HashMap::new(), leaving: HashSet::new(), handles: HashSet::new(), handle_bases: HashMap::new(), method_target: None, method_target_used: Cell::new(false), operator_method: None, imported_modules: Vec::new(), module_names: HashMap::new(), plain_names: HashMap::new(), ambiguous: HashMap::new(), aliases: HashMap::new(), imported_items: Vec::new(),
             errors: Vec::new(), used_unknown: Cell::new(false), probing: false, probe_targets: Vec::new(),
         };
         for builtin in runtime::builtins() {
@@ -877,14 +879,13 @@ impl Sema {
     fn note_copy(&mut self, ty: &Type, span: &Span, name: &str, source_mutable: bool) {
         let written = self.source.lines().nth(span.line)
             .is_some_and(|line| line.chars().skip(span.col).take(name.chars().count()).eq(name.chars()));
-        // A String is copied like a struct holding one, counting another user of its bytes
-        let struct_like = ty.is_string() || matches!(ty, Type::Class(name) if self.structs.contains(name));
+        let struct_like = matches!(ty, Type::Class(name) if self.structs.contains(name));
         if written && struct_like {
             let spans = self.copies.entry(self.module.clone()).or_default();
             if !spans.iter().any(|s| s.line == span.line && s.col == span.col) {
                 spans.push(span.clone());
             }
-            if source_mutable || ty.is_string() || self.has_shared(ty, 0) {
+            if source_mutable || self.has_shared(ty, 0) {
                 self.marked_copies.insert((self.module.clone(), span.line, span.col));
             }
         }
@@ -924,8 +925,8 @@ impl Sema {
     /// array moves if what it holds does. Copies of them are made explicitly
     /// with `.clone()`.
     ///
-    /// A `struct` is copied, so are a `String`, which never changes and whose
-    /// copies share its bytes, numbers, bools, chars, `&` and `Shared`.
+    /// A `struct` is copied, like `String`, whose copies share its bytes, and
+    /// so are numbers, bools, chars, `&` and `Shared`.
     fn moves(&self, ty: &Type) -> bool {
         self.moves_within(ty, 0)
     }
@@ -938,7 +939,7 @@ impl Sema {
         }
         match ty {
             Type::Unique(_) | Type::Buffer(_) => true,
-            Type::Class(name) => !ty.is_string() && !self.structs.contains(name) && self.classes.contains_key(name),
+            Type::Class(name) => !self.structs.contains(name) && self.classes.contains_key(name),
             Type::Enum(name) => self.enums.get(name)
                 .is_some_and(|variants| variants.iter().any(|(_, _, payload)| self.moves_within(payload, depth + 1))),
             Type::Array(element, _) => self.moves_within(element, depth + 1),
@@ -1071,7 +1072,15 @@ impl Sema {
             Type::Enum(instance) => self.type_instances.get(instance).and_then(|(_, args)| args.first().cloned()),
             _ => None,
         };
-        if let (Some(Type::Ref(value_ty)), false) = (present_ty, matches!(default.kind, ExprKind::Leave(_))) {
+        // Out of something only borrowed, like `decl.block ?? return` with `decl` a `&Declaration`,
+        // a value that moves can't be taken: it gives a reference to it, like `is` and `match` do
+        let by_ref = matches!(self.owner_of(&scrutinee), Owner::Borrowed { .. })
+            && present_ty.as_ref().is_some_and(|ty| !matches!(ty, Type::Ref(_)) && self.moves(ty));
+        let present_ty = if by_ref { present_ty.map(|ty| Type::Ref(Box::new(ty))) } else { present_ty };
+        // A default that leaves, like `?? return` or `?? panic(...)`, gives no value to reference
+        let default_leaves = matches!(default.kind, ExprKind::Leave(_)) || self.leaves(&default)
+            || matches!(default.kind, ExprKind::FunctionCall { receiver: Some(_), .. }) && self.probe_type(&default) == Type::Exit;
+        if let (Some(Type::Ref(value_ty)), false) = (present_ty, default_leaves) {
             if !matches!(self.probe_type(&default), Type::Ref(_)) {
                 default = if matches!(default.kind, ExprKind::Identifier(_) | ExprKind::FieldAccess { .. }) {
                     Expr::new(ExprKind::Ref(Box::new(default)), span.clone())
@@ -1084,6 +1093,10 @@ impl Sema {
                 };
             }
         }
+        let mut present_value = Expr::new(ExprKind::Identifier(binding.clone()), span.clone());
+        if by_ref {
+            present_value = Expr::new(ExprKind::Ref(Box::new(present_value)), span.clone());
+        }
         let arms = vec![
             MatchArm {
                 pattern: Pattern::EnumVariant {
@@ -1091,7 +1104,7 @@ impl Sema {
                     variant: present.to_string(),
                     payload: Some(Box::new(Pattern::name(&binding, span.clone()))),
                 },
-                block: Block::of_value(Expr::new(ExprKind::Identifier(binding), span.clone())),
+                block: Block::of_value(present_value),
                 span: span.clone(),
             },
             MatchArm {
@@ -1583,7 +1596,7 @@ impl Sema {
             let prev_borrowed = self.borrowed.clone();
             let moved_before = self.moved.clone();
             self.check_value_block(otherwise, None, "bind", span);
-            if !block_leaves(otherwise) {
+            if !self.block_leaves(otherwise) {
                 diagnostic::throw(
                     "after '??' of 'bind' comes what happens when the value doesn't match, \
                      it has to leave with `return`, `break`, `continue` or a call like `panic(...)`",
@@ -1869,9 +1882,94 @@ impl Sema {
     }
 
     pub fn push_func(&mut self, name: String, params: Vec<Param>, return_type: Type, visibility: Visibility) {
+        if return_type == Type::Exit {
+            self.leaving.insert(name.clone());
+        }
         self.functions.insert(name, (params, return_type, visibility, self.module.clone()));
     }
 
+    /// Whether `expr` calls a function that never comes back, one returning
+    /// `exit` like `panic`. A checked call knows it by its type, an unchecked
+    /// one is looked up in [`Sema::leaving`], which only knows free functions.
+    fn is_leaving_call(&self, expr: &Expr) -> bool {
+        if expr.ty == Type::Exit {
+            return true;
+        }
+        let ExprKind::FunctionCall { name, receiver: None, .. } = &expr.kind else { return false };
+        // A variable holding a lambda isn't the function with its name
+        if self.scope.contains_key(name) {
+            return false;
+        }
+        // An imported one is called by its name, like `fail` for `errors::fail`
+        self.leaving.contains(name) || self.aliases.get(name).is_some_and(|qualified| self.leaving.contains(qualified))
+    }
+
+    /// Whether `expr` never gives a value because it always leaves: a call
+    /// that never comes back, an `if` with `else` or a `match` whose blocks all leave.
+    fn leaves(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::If { then_block, else_block: Some(else_block), .. } => self.block_leaves(then_block) && self.block_leaves(else_block),
+            ExprKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|arm| self.block_leaves(&arm.block)),
+            _ => self.is_leaving_call(expr),
+        }
+    }
+
+    /// Whether the statements `body` always leave before their end, with
+    /// `return`, `break`, `continue` or a call that never comes back, also in
+    /// both branches of an `if`.
+    fn diverges(&self, body: &[Stmt]) -> bool {
+        match body.last().map(|stmt| &stmt.kind) {
+            Some(StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue) => true,
+            Some(StmtKind::Expression(expr)) => self.leaves(expr),
+            _ => false,
+        }
+    }
+
+    /// Whether `block` always leaves, see [`Sema::diverges`].
+    fn block_leaves(&self, block: &Block) -> bool {
+        match &block.value {
+            Some(value) => self.leaves(value),
+            None => self.diverges(&block.stmts),
+        }
+    }
+
+    /// Whether the statements of a function body always leave it with a value
+    /// before their end: with `return` or a call that never comes back, in
+    /// every branch of an `if` or `match` at the end, or in a `while true`
+    /// loop without `break` that can only be left that way.
+    fn returns_always(&self, body: &[Stmt]) -> bool {
+        // Any statement that always leaves ends it, the code after it never runs
+        body.iter().any(|stmt| match &stmt.kind {
+            StmtKind::While { condition: Expr { kind: ExprKind::Boolean(true), .. }, body } => !breaks(body),
+            StmtKind::Return(_) => true,
+            StmtKind::Expression(expr) => self.expr_returns(expr),
+            _ => false,
+        })
+    }
+
+    /// Whether `block` always leaves the function, with `return` or a call
+    /// that never comes back, also in every branch of an `if` or `match` at
+    /// its end. Unlike [`Sema::block_leaves`], `break` and `continue` don't
+    /// count, the code after the loop or the next round still runs.
+    fn block_returns(&self, block: &Block) -> bool {
+        if let Some(value) = &block.value {
+            return self.expr_returns(value);
+        }
+        match block.stmts.last().map(|stmt| &stmt.kind) {
+            Some(StmtKind::Return(_)) => true,
+            Some(StmtKind::Expression(expr)) => self.expr_returns(expr),
+            _ => false,
+        }
+    }
+
+    /// [`Sema::block_returns`] for an expression at a block's end.
+    fn expr_returns(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::If { then_block, else_block: Some(else_block), .. } => self.block_returns(then_block) && self.block_returns(else_block),
+            ExprKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|arm| self.block_returns(&arm.block)),
+            _ => self.is_leaving_call(expr),
+        }
+    }
 
     /// Runs the step `phase` of checking on the statements of a whole module.
     /// Every step runs for all modules before the next one starts, see
@@ -3050,7 +3148,7 @@ impl Sema {
                     }
                 }
                 let ret = return_type.clone().unwrap_or(Type::Void);
-                if !(ret.is_number() || ret == Type::Void || ret.is_string() || matches!(ret, Type::Handle(_)) || self.nullable_handle(&ret)) {
+                if !(ret.is_number() || matches!(ret, Type::Void | Type::Exit) || ret.is_string() || matches!(ret, Type::Handle(_)) || self.nullable_handle(&ret)) {
                     SemanticError::ExternReturnType { ty: ret, span: decl.span.clone() }.throw(&self.source);
                 }
                 self.push_func(name.clone(), params.clone(), ret, visibility.clone());
@@ -3962,6 +4060,13 @@ impl Sema {
             StmtKind::Return(expr) => {
                 // At the top level, `return` ends the program with an exit code
                 let cur = self.current_return_type.clone().unwrap_or(Type::INT32);
+                if cur == Type::Exit {
+                    diagnostic::throw(
+                        "this function returns `exit`, it never comes back, so it can't `return`. End it with a call like `panic(...)`",
+                        Some(stmt.span.clone()),
+                        &self.source,
+                    );
+                }
                 // `return;` gives the empty value `()`, in a function without a value it gives nothing
                 let bare = matches!(&expr.kind, ExprKind::Tuple(values) if values.is_empty());
                 let ty = if bare && cur == Type::Void {
@@ -4222,7 +4327,7 @@ impl Sema {
             self.check_value_block(&mut arm.block, value_ty, "arm", &arm.span);
             known_after.retain(|path, variant| self.known.get(path) == Some(variant));
             // Variables declared in the arm are gone afterwards, and an arm leaving the function never gets there
-            if !block_returns(&arm.block) {
+            if !self.block_returns(&arm.block) {
                 moved_after.extend(self.moved.iter().filter(|path| prev_scope.contains_key(path_root(path))).cloned());
             }
             self.scope = prev_scope;
@@ -4271,7 +4376,9 @@ impl Sema {
             }
             // `panic(...)`, `exit(...)` or a match whose arms all leave never come
             // back, there's no value to give
-            (Some(value), Some(_)) if leaves(value) => {
+            // A method returning `exit` is only known by the type of the call
+            (Some(value), Some(_)) if self.leaves(value)
+                || matches!(value.kind, ExprKind::FunctionCall { receiver: Some(_), .. }) && self.probe_type(value) == Type::Exit => {
                 self.check_unused(value);
             }
             // `Some(ty) => expr.ty = ty` where the arm has to give a value
@@ -4304,7 +4411,7 @@ impl Sema {
                 // The first value decides the type of the others
                 None => *result_ty = Some(self.check_expr(value)),
             },
-            (None, Some(_)) if !diverges(&block.stmts) => {
+            (None, Some(_)) if !self.diverges(&block.stmts) => {
                 SemanticError::BlockWithoutValue { what, span: span.clone() }.throw(&self.source);
             }
             (None, _) => {}
@@ -4391,7 +4498,7 @@ impl Sema {
         }
         self.drop_is_bindings(is_mark);
         let mut moved_after = std::mem::replace(&mut self.moved, moved_before.clone());
-        if block_returns(then_block) {
+        if self.block_returns(then_block) {
             moved_after = moved_before;
         }
         match else_block {
@@ -4400,7 +4507,7 @@ impl Sema {
                 if !as_value {
                     self.check_not_thrown_away(else_block);
                 }
-                if !block_returns(else_block) {
+                if !self.block_returns(else_block) {
                     moved_after.extend(self.moved.drain());
                 }
             }
@@ -4430,7 +4537,7 @@ impl Sema {
     /// Panics if the branch ends in a value.
     fn check_not_thrown_away(&self, block: &Block) {
         let Some(value) = block.value.as_deref() else { return };
-        if matches!(value.ty, Type::Void | Type::Unknown) || leaves(value) {
+        if matches!(value.ty, Type::Void | Type::Unknown) || self.leaves(value) {
             return;
         }
         diagnostic::throw(
@@ -6886,7 +6993,7 @@ impl Sema {
             }
             None => {
                 let ret = known_ret.unwrap_or(Type::Void);
-                if ret != Type::Void && !returns_always(&body.stmts) {
+                if ret != Type::Void && !self.returns_always(&body.stmts) {
                     diagnostic::throw(
                         format!("this lambda can reach its end without giving a '{}', it needs a `return` there",
                             written_type(&crate::analysis::show_type(&ret))),
@@ -7267,7 +7374,7 @@ impl Sema {
                 if let (Some(stmts), false, false) = (body.as_mut(), ret == Type::Void, is_ctor) {
                     if let Some(last) = stmts.last_mut() {
                         let gives_value = match &last.kind {
-                            StmtKind::Expression(expr @ Expr { kind: ExprKind::If { else_block: Some(_), .. } | ExprKind::Match { .. }, .. }) => !leaves(expr),
+                            StmtKind::Expression(expr @ Expr { kind: ExprKind::If { else_block: Some(_), .. } | ExprKind::Match { .. }, .. }) => !self.leaves(expr),
                             _ => false,
                         };
                         if gives_value {
@@ -7279,7 +7386,7 @@ impl Sema {
                 // A function giving a `Result<(), E>` gives `Ok(())` when it reaches its end
                 let gives_unit_result = self.result_types(&ret).is_some_and(|(ok, _)| ok == Type::Tuple(Vec::new()));
                 if let (Some(stmts), true) = (body.as_mut(), gives_unit_result) {
-                    if !returns_always(stmts) {
+                    if !self.returns_always(stmts) {
                         let span = stmts.last().map(|stmt| stmt.span.clone()).unwrap_or_else(|| decl.span.clone());
                         let unit = Expr::new(ExprKind::Tuple(Vec::new()), span.clone());
                         stmts.push(Stmt::new(StmtKind::Return(unit), span, Type::Unknown));
@@ -7287,7 +7394,7 @@ impl Sema {
                 }
                 if let Some(stmts) = body {
                     self.check_stmts(stmts);
-                    if !returns_always(stmts) {
+                    if !self.returns_always(stmts) {
                         let end = stmts.last().map(|stmt| stmt.span.clone()).unwrap_or_else(|| decl.span.clone());
                         self.check_given_back(&end);
                     }
@@ -7301,7 +7408,7 @@ impl Sema {
                 // A function giving a value has to give one on every way through it. A
                 // constructor gives its object by itself
                 if let (Some(stmts), false, false) = (body.as_ref(), ret == Type::Void, is_ctor) {
-                    if !returns_always(stmts) {
+                    if !self.returns_always(stmts) {
                         self.known = prev_known;
                         self.loop_depth = prev_loops;
                         self.scope = prev_scope;
@@ -7310,9 +7417,15 @@ impl Sema {
                         self.globals = prev_globals;
                         self.binding_roots = prev_roots;
                         self.current_return_type = None;
-                        diagnostic::throw(
+                        let shown = name.rsplit("::").next().unwrap_or(name);
+                        let message = if ret == Type::Exit {
+                            format!("'{}' returns `exit`, so it must never come back, but it can reach its end. End it with a call like `panic(...)`", shown)
+                        } else {
                             format!("'{}' can reach its end without giving a '{}', it needs a `return` there",
-                                name.rsplit("::").next().unwrap_or(name), written_type(&crate::analysis::show_type(&ret))),
+                                shown, written_type(&crate::analysis::show_type(&ret)))
+                        };
+                        diagnostic::throw(
+                            message,
                             Some(decl.span.clone()),
                             &self.source,
                         );
@@ -7391,27 +7504,6 @@ impl Sema {
     }
 }
 
-/// Whether the statements `body` always leave before their end, with
-/// `return`, `break`, `continue`, `panic(...)` or `exit(...)`, also in both
-/// branches of an `if`.
-fn diverges(body: &[Stmt]) -> bool {
-    match body.last().map(|stmt| &stmt.kind) {
-        Some(StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue) => true,
-        Some(StmtKind::Expression(expr)) => leaves(expr),
-        _ => false,
-    }
-}
-
-/// Whether `expr` never gives a value because it always leaves: a call of
-/// `panic` or `exit`, an `if` with `else` or a `match` whose blocks all leave.
-fn leaves(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::If { then_block, else_block: Some(else_block), .. } => block_leaves(then_block) && block_leaves(else_block),
-        ExprKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|arm| block_leaves(&arm.block)),
-        _ => is_leaving_call(expr),
-    }
-}
-
 /// The type `shown` like it's written in code, without the modules its names
 /// are from: `Result<Token, String>` for `result::Result<token::Token,String>`.
 pub fn written_type(shown: &str) -> String {
@@ -7437,18 +7529,6 @@ pub fn written_type(shown: &str) -> String {
     }
     written.push_str(&word);
     written
-}
-
-/// Whether the statements of a function body always leave it with a value
-/// before their end: with `return` or a call like `panic(...)`, in every
-/// branch of an `if` or `match` at the end, or in a `while true` loop without
-/// `break` that can only be left that way.
-fn returns_always(body: &[Stmt]) -> bool {
-    // Any statement that always leaves ends it, the code after it never runs
-    body.iter().any(|stmt| match &stmt.kind {
-        StmtKind::While { condition: Expr { kind: ExprKind::Boolean(true), .. }, body } => !breaks(body),
-        _ => block_returns(&Block { stmts: vec![stmt.clone()], value: None }),
-    })
 }
 
 /// Whether `body`, a loop's body, has a `break` that leaves this loop, not
@@ -7479,36 +7559,6 @@ fn breaks(body: &[Stmt]) -> bool {
     })
 }
 
-/// Whether `block` always leaves the function, with `return`, `panic(...)` or
-/// `process::exit(...)`, also in every branch of an `if` or `match` at its
-/// end. Unlike [`block_leaves`], `break` and `continue` don't count, the code
-/// after the loop or the next round still runs.
-fn block_returns(block: &Block) -> bool {
-    fn expr_returns(expr: &Expr) -> bool {
-        match &expr.kind {
-            ExprKind::If { then_block, else_block: Some(else_block), .. } => block_returns(then_block) && block_returns(else_block),
-            ExprKind::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|arm| block_returns(&arm.block)),
-            _ => is_leaving_call(expr),
-        }
-    }
-    if let Some(value) = &block.value {
-        return expr_returns(value);
-    }
-    match block.stmts.last().map(|stmt| &stmt.kind) {
-        Some(StmtKind::Return(_)) => true,
-        Some(StmtKind::Expression(expr)) => expr_returns(expr),
-        _ => false,
-    }
-}
-
-/// Whether `block` always leaves, see [`diverges`].
-fn block_leaves(block: &Block) -> bool {
-    match &block.value {
-        Some(value) => leaves(value),
-        None => diverges(&block.stmts),
-    }
-}
-
 /// The operator `op` on the checked strings `lhs` and `rhs` as calls of the
 /// methods of the prelude's `String`: `a + b` is `a.concat(b)`, or
 /// `a.concat_char(b)` for a char `b`, `a == b` is `a.equals(b)`, and an
@@ -7536,11 +7586,6 @@ fn string_operator(lhs: Expr, op: &Token, rhs: Expr, span: &Span) -> ExprKind {
             ExprKind::BinaryExpr { lhs: Box::new(method("compare", Type::INT32)), op: op.clone(), rhs: Box::new(zero) }
         }
     }
-}
-
-/// Whether `expr` calls `panic` or `process::exit`, which never come back.
-fn is_leaving_call(expr: &Expr) -> bool {
-    matches!(&expr.kind, ExprKind::FunctionCall { name, receiver: None, .. } if name == "panic" || name == "process::exit")
 }
 
 /// Whether `ty` contains `Self`, the type implementing a trait.

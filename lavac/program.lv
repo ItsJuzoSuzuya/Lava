@@ -49,7 +49,12 @@ pub class Program {
     if !diagnostics.is_empty() 
       return Err(diagnostics);
 
+    mut i: uint64 = 0;
     for module in asts {
+      // `bug` points into this module
+      self.context.file = graph.modules[i].path.clone();
+      self.context.source = graph.modules[i].source.clone();
+      i += 1;
       for stmt in module {
         if stmt.kind is StmtKind::Declaration(decl)
           decl.codegen(self.context);

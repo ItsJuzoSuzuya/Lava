@@ -10,6 +10,21 @@ import std::string::{Print};
 pub struct Diagnostic {
   pub error: CompileError;
   pub location: Option<Location>;
+
+  /// Prints the error, with the line of `source` it points at and `^` under the span
+  pub func report(&self, source: &String) {
+    match self.location {
+      Some(location) => {
+        print(location.to_string() + ": " + self.error.message());
+        let lines = source.split('\n');
+        let line_text = lines.at(location.span.line - 1) ?? "";
+        let number = location.span.line.to_string();
+        print("  " + number + " | " + line_text);
+        print("  " + " ".repeat(number.len()) + " | " + " ".repeat(location.span.col - 1) + "^".repeat(location.span.len));
+      }
+      None => print("error: " + self.error.message()),
+    }
+  }
 }
 
 pub struct Location {
@@ -30,6 +45,8 @@ pub enum CompileError {
   TargetTripleInvalid => TargetTriple,
   CompilationFailure => String,
   LinkingFailure => String,
+  /// A bug in lavac: codegen got something sema should have caught
+  Internal => String,
 
   pub func message(&self) -> String {
     match self {
@@ -38,6 +55,7 @@ pub enum CompileError {
       CompileError::TargetTripleInvalid(triple) => "Couldn't build Target from Triple " + triple.arch
       CompileError::CompilationFailure(message) => "An error occured while compiling: " + message
       CompileError::LinkingFailure(message) => "An error occured while linking: " + message
+      CompileError::Internal(message) => "internal compiler error: " + message
     }
   }
 }
@@ -66,6 +84,10 @@ pub enum ParseError {
     feature: String,
     span: Span
   },
+  FunctionExpected => {
+    context: String,
+    got: Token
+  },
   FunctionUpperCase => {
     function: String,
     span: Span
@@ -85,11 +107,12 @@ pub enum ParseError {
 
   pub func message(&self) -> String {
     match self {
-      ParseError::ExpectedExpression(token) => "Expected an expression but got '" + token.as_string() + "'"
-      ParseError::ExpectedIdentifier(token) => "Expected an identifier but got '" + token.as_string() + "'"
+      ParseError::ExpectedExpression(token) => "Expected an expression but got '" + token.to_string() + "'"
+      ParseError::ExpectedIdentifier(token) => "Expected an identifier but got '" + token.to_string() + "'"
       ParseError::ExpectedIntegerLiteral(_) => "Expected an integer literal"
-      ParseError::ExpectedType(token) => "Expected 'type' but got '" + token.as_string() + "'"
+      ParseError::ExpectedType(token) => "Expected 'type' but got '" + token.to_string() + "'"
       ParseError::FeatureNotImplemented(feature, _) => feature + " is not implemented yet!"
+      ParseError::FunctionExpected(context, got) => "Expected a function " + context + " but got '" + got.kind.to_string() + "'"
       ParseError::FunctionUpperCase(function, _) => "'" + function + "' is upper case. Upper case functions are reserved for Constructors!"
       ParseError::InvalidBinaryOperation(token) => "Provided an invalid token as operator for binary expression: " + token.kind.to_string()
       ParseError::Lex(err) => "Lexing failed: " + err.message()
@@ -107,6 +130,7 @@ pub enum ParseError {
       ParseError::ExpectedIntegerLiteral(span) => span
       ParseError::ExpectedType(token) => token.span
       ParseError::FeatureNotImplemented(_, span) => span
+      ParseError::FunctionExpected(_, got) => got.span
       ParseError::FunctionUpperCase(_, span) => span
       ParseError::InvalidBinaryOperation(token) => token.span
       ParseError::Lex(err) => err.span()
@@ -134,6 +158,15 @@ pub enum SemanticError {
     decl: String,
     span: Span
   }
+  DuplicateImpl => {
+    trait_name: String,
+    ty: String,
+    span: Span
+  },
+  DuplicateMethod => {
+    method: String,
+    span: Span
+  },
   FieldWithoutValue => {
     field: String,
     span: Span
@@ -219,6 +252,10 @@ pub enum SemanticError {
     class_ty: String,
     span: Span
   },
+  UnknownTrait => {
+    name: String,
+    span: Span
+  },
   WrongArgCount => {
     function: String,
     expected: uint64,
@@ -232,6 +269,8 @@ pub enum SemanticError {
       SemanticError::ConstantExpected(context, _) => context + " must be constant"
       SemanticError::EmptyArrayUndefined(_) => "empty arrays have no defined use case"
       SemanticError::DeclarationExistsAlready(ctx, decl, _) => ctx + " '" + decl + "' already exists"
+      SemanticError::DuplicateImpl(trait_name, ty, _) => "'" + ty + "' implements '" + trait_name + "' already"
+      SemanticError::DuplicateMethod(method, _) => "'" + method + "' exists already, a type can't have two methods with the same name"
       SemanticError::FieldWithoutValue(field, _) => "field '" + field + "' has no value, give it a default or a constructor parameter named '" + field + "'"
       SemanticError::IfBranchMismatch(then_ty, else_ty, _) => "'if' and 'else' have different types: 'if' gives '" + then_ty.to_string() + "', but 'else' gives '" + else_ty.to_string() + "'"
       SemanticError::InitOutsideField(_) => "`init` only exists in a field's default, where it holds the constructor's parameters"
@@ -256,6 +295,7 @@ pub enum SemanticError {
       SemanticError::UnknownField(field, class_ty, _) => "'" + field+ "' doesn't exist as a field in '" + class_ty + "'"
       SemanticError::UnknownInitParam(param, _) => "'" + param + "' isn't a parameter of the constructor"
       SemanticError::UnknownClass(class_ty, _) => "'" + class_ty + "' is an undefined class"
+      SemanticError::UnknownTrait(name, _) => "'" + name + "' is an undefined trait"
       SemanticError::WrongArgCount(function, expected, got, _) => "'" + function + "' takes " + expected.to_string() + " arguments, but got " + got.to_string()
     }
   } 
@@ -266,6 +306,8 @@ pub enum SemanticError {
       SemanticError::ConstantExpected(_, span) => span
       SemanticError::EmptyArrayUndefined(span) => span
       SemanticError::DeclarationExistsAlready(_, _, span) => span
+      SemanticError::DuplicateImpl(_, _, span) => span
+      SemanticError::DuplicateMethod(_, span) => span
       SemanticError::FieldWithoutValue(_, span) => span
       SemanticError::IfBranchMismatch(_, _, span) => span
       SemanticError::InitOutsideField(span) => span
@@ -285,7 +327,8 @@ pub enum SemanticError {
       SemanticError::UnknownVariable(_, span) => span
       SemanticError::UnknownField(_, _, span) => span
       SemanticError::UnknownInitParam(_, span) => span
-      SemanticError::UnknownClass(_, span) => span 
+      SemanticError::UnknownClass(_, span) => span
+      SemanticError::UnknownTrait(_, span) => span
       SemanticError::WrongArgCount(_, _, _, span) => span
     }
   }

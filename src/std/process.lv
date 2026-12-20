@@ -9,13 +9,13 @@
 
 import std::result::{Result};
 
-extern "exit" func c_exit(code: int32);
+extern "exit" func c_exit(code: int32) -> exit;
 extern "system" func c_system(command: String) -> int32;
 // Takes the stream to flush, 0 flushes all of them
 extern "fflush" func c_fflush(stream: int64) -> int32;
 
 // Stops the program with the exit code `code`.
-pub func exit(code: ExitCode) {
+pub func exit(code: ExitCode) -> exit {
   c_exit(code.to_int());
 }
 

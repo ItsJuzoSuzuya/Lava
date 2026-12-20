@@ -12,6 +12,10 @@ pub enum Type {
     Char,
     Unknown,
     Void,
+    /// `-> exit`, the return type of a function that never comes back, like
+    /// `panic`. Calls of it leave like `return` does, so they fit anywhere a
+    /// value is wanted, like after `??` or as a match arm.
+    Exit,
 
     /// `float32` or `float64`.
     Float { bits: u32 },
@@ -70,6 +74,7 @@ impl Display for Type {
             Type::Char          => write!(f, "char"),
             Type::Unknown       => write!(f, "Unknown"),
             Type::Void          => write!(f, "Void"),
+            Type::Exit          => write!(f, "exit"),
 
             Type::Float { bits }        => write!(f, "float{}", bits),
             Type::Int { bits, signed }  => write!(f, "{}int{}", if *signed { "" } else { "u" }, bits),
@@ -207,7 +212,7 @@ impl<'ctx> Type {
     pub fn to_llvm(&self, ctx: &CodegenContext<'ctx>) -> BasicTypeEnum<'ctx> {
         match self {
             Type::Unknown => panic!("Unknown type reached codegen — sema did not resolve it"),
-            Type::Void => panic!("Void has no LLVM basic type"),
+            Type::Void | Type::Exit => panic!("'{}' has no LLVM basic type", self),
 
             Type::Float { bits: 32 } => ctx.context.f32_type().into(),
             Type::Float { .. } => ctx.context.f64_type().into(),
@@ -235,7 +240,7 @@ impl<'ctx> Type {
     pub fn to_fn_type(&self, param_types: &[BasicMetadataTypeEnum<'ctx>], ctx: &CodegenContext<'ctx>) -> FunctionType<'ctx> {
         match self {
             Type::Unknown => panic!("Unknown type reached codegen — sema did not resolve it"),
-            Type::Void => ctx.context.void_type().fn_type(param_types, false),
+            Type::Void | Type::Exit => ctx.context.void_type().fn_type(param_types, false),
 
             Type::Float { bits: 32 } => ctx.context.f32_type().fn_type(param_types, false),
             Type::Float { .. } => ctx.context.f64_type().fn_type(param_types, false),

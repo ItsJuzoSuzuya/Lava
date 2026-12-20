@@ -551,3 +551,107 @@ enum Kind {
 func f(k: Kind is Nope) {}
 --- error
 'Kind' has no variant 'Nope'
+
+=== a function returning exit never comes back, like panic
+import std::option::{Option};
+func fail(message: String) -> exit {
+  panic("internal error: " + message);
+}
+// It may call one declared after it
+func fail_loudly(message: String) -> exit {
+  stop(message);
+}
+func stop(message: String) -> exit {
+  fail(message);
+}
+func get(o: Option<int32>) -> int32 {
+  let v = o ?? fail("no value");
+  return v;
+}
+func name(n: int32) -> String {
+  match n {
+    1 => "one",
+    _ => fail_loudly("no name"),
+  }
+}
+print(get(Some(3)));
+print(name(1));
+print(get(None));
+--- output
+3
+one
+error: internal error: no value
+
+=== a method returning exit never comes back either
+import std::option::{Option};
+class Checker {
+  pub name: String;
+  func bug(&self, message: String) -> exit {
+    panic(self.name + ": " + message);
+  }
+  func get(&self, o: Option<int32>) -> int32 {
+    let v = o ?? self.bug("no value");
+    return v;
+  }
+}
+let checker = Checker("checker");
+print(checker.get(Some(2)));
+print(checker.get(None));
+--- output
+2
+error: checker: no value
+
+=== a function without exit can come back
+import std::option::{Option};
+func fail() {
+  panic("no");
+}
+func get(o: Option<int32>) -> int32 {
+  let v = o ?? fail();
+  return v;
+}
+--- error
+type 'Void' does not match 'int32'
+
+=== a function returning exit can't return
+func fail(ok: bool) -> exit {
+  if ok {
+    return;
+  }
+  panic("no");
+}
+--- error
+it never comes back, so it can't `return`
+
+=== a function returning exit can't reach its end
+func fail(ok: bool) -> exit {
+  if ok {
+    panic("no");
+  }
+}
+--- error
+'fail' returns `exit`, so it must never come back, but it can reach its end
+
+=== exit is still a name everywhere else
+func exit(code: int32) -> int32 {
+  return code + 1;
+}
+print(exit(1));
+--- output
+2
+
+=== exit after ?? of a reference gives the reference
+import std::hashmap::{HashMap};
+func fail(message: String) -> exit {
+  panic(message);
+}
+mut ages = HashMap<String, String>();
+ages.set("ann", "forty");
+let ann = "ann";
+let bob = "bob";
+let age = ages.get(&ann) ?? fail("no age");
+print(age);
+let other = ages.get(&bob) ?? fail("no age for bob");
+--- output
+forty
+error: no age for bob

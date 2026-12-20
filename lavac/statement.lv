@@ -13,8 +13,9 @@ pub class Statement {
   pub span: Span;
 
   func codegen_function(&self, mut ctx: &CodegenContext, decl: &Declaration is Function) {
-    decl.ty bind DeclarationType::Function(args, body, _);
-    let (fun, _) = ctx.module.get_function(decl.name) ?? return;
+    decl.ty bind DeclarationType::Function(args, block, _, _);
+    let body = block ?? ctx.bug("function '" + decl.full_name() + "' has no body", decl.span);
+    let (fun, _) = ctx.module.get_function(decl.full_name()) ?? ctx.bug("function '" + decl.full_name() + "' wasn't declared", decl.span);
 
     let outside = ctx.builder.get_insert_block();
     let bb = ctx.context.append_basic_block(fun, "entry");
@@ -37,7 +38,7 @@ pub class Statement {
 
   func codegen_constructor(&self, mut ctx: &CodegenContext, decl: &Declaration is Construct, fields: &Vector<Field>) {
     decl.ty bind DeclarationType::Construct(cls, args, body);
-    let (fun, _) = ctx.module.get_function(decl.name) ?? return;
+    let (fun, _) = ctx.module.get_function(decl.name) ?? ctx.bug("constructor '" + decl.name + "' wasn't declared", decl.span);
     // The constructor's return type is the class, `%String`
     let struct_ty = type::Type::Class(cls).to_llvm(ctx);
 
@@ -63,7 +64,7 @@ pub class Statement {
     i = 0;
     for field in fields {
       if field.default is None {
-        let value = ctx.load_variable(field.name) ?? return;
+        let value = ctx.load_variable(field.name) ?? ctx.bug("field '" + field.name + "' has no constructor parameter", field.type.span);
         ctx.builder.build_store(value, ctx.builder.build_struct_gep(struct_ty, address, i));
       }
       i += 1;
@@ -73,14 +74,15 @@ pub class Statement {
     i = 0;
     for field in fields {
       if field.default is Some(default) {
-        let value = default.codegen(ctx) ?? return;
+        let value = default.codegen(ctx) ?? ctx.bug("the default of '" + field.name + "' has no value", default.span);
         ctx.builder.build_store(value, ctx.builder.build_struct_gep(struct_ty, address, i));
       }
       i += 1;
     }
 
-    // 6. The user's code
-    body.codegen_body(ctx);
+    // 6. The user's code if a block was defined
+    if body is Some(block)
+      block.codegen_body(ctx);
 
     // 7. `return self`, unless the body already ended the block
     if !ctx.builder.get_insert_block().has_terminator() {
@@ -97,7 +99,7 @@ impl Codegen for Statement {
   pub func codegen(self, mut ctx: &CodegenContext) -> Option<Value> {
     match self.kind {
       StmtKind::Assignment(var, val) => {
-        let v = val.codegen(ctx) ?? return None;
+        let v = val.codegen(ctx) ?? ctx.bug("the assigned value has no value", val.span);
         ctx.store_variable(var, v);
         return None;
       }
@@ -141,21 +143,28 @@ impl Codegen for Statement {
             }
           }
           DeclarationType::Construct => ()
+          DeclarationType::Trait => ()
+          DeclarationType::Impl(_, _, methods) => {
+            for method in methods {
+              method.codegen(ctx);
+            }
+          }
         }
       }
       StmtKind::Instantiation(name, _, expr, is_mut) => {
-        let value = expr.codegen(ctx) ?? return None;
+        let value = expr.codegen(ctx) ?? ctx.bug("the value of '" + name + "' has no value", expr.span);
         ctx.declare_variable(name, value, expr.ty.to_llvm(ctx), is_mut);
         return None;
       }
       StmtKind::Print(expr) => {
         ctx.load_print_fn();
-        let value = expr.codegen(ctx) ?? return None;
+        let value = expr.codegen(ctx) ?? ctx.bug("the printed value has no value", expr.span);
         mut args = Vector<Value>();
-        args.push(ctx.builder.build_const_str_ptr((expr.ty.formatter() ?? return None) + "\n", "format"));
+        let format = expr.ty.formatter() ?? ctx.bug("'" + expr.ty.to_string() + "' can't be printed", expr.span);
+        args.push(ctx.builder.build_const_str_ptr(format + "\n", "format"));
         expr.print_args(ctx, value, expr.ty, &args);
 
-        return ctx.call_fn("printf", &args);
+        return ctx.call_fn("printf", &args, self.span);
       }
       StmtKind::Return(expr) => match expr {
         Some(expr) => return ctx.builder.build_return(expr.codegen(ctx)),

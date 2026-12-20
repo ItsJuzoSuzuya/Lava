@@ -2,6 +2,10 @@ import llvm;
 import std::option::{Option};
 import std::hashmap::{HashMap, Hash};
 import std::vector::{Vector};
+import std::path::{Path};
+import std::process;
+import diagnostic;
+import span;
 
 /// Everything codegen needs while turning the program into LLVM IR: where
 /// instructions go, the module they end up in and the variables in scope.
@@ -16,6 +20,16 @@ pub class CodegenContext {
   pub scopes: Vector<HashMap<String, Variable>> = [HashMap()];
   /// The field names of each class, in order, for `field_index`
   pub class_fields: HashMap<String, Vector<String>> = HashMap();
+  /// The file of the module being generated and its text, for `bug`
+  pub file: Path = Path("");
+  pub source: String = "";
+
+  /// Stops the compiler with an error at `span`: codegen got something sema
+  /// should have caught, a bug in lavac
+  pub func bug(&self, message: String, span: Span) -> exit {
+    Diagnostic(CompileError::Internal(message), Some(Location(self.file.clone(), span))).report(&self.source);
+    process::exit(process::ExitCode::Failed);
+  }
 
   /// Opens a new innermost scope
   pub func push_scope(mut &self) {
@@ -84,45 +98,45 @@ pub class CodegenContext {
     }
   }
 
-  /// The position of `field` in the class `cls`, `None` if it has no such field
+  /// The position of `field` in the class `cls`, `None` if there's no such class or field
   pub func field_index(&self, field: &String, cls: &String) -> Option<uint64> {
-    let cls = self.class_fields.get(cls) ?? return None;
-    return cls.position((f) => f == field);
-  }
+  let cls = self.class_fields.get(cls) ?? return None;
+  return cls.position((f) => f == field);
+}
 
-  /// Registers the X86 backend, needed before a target can be looked up or code written.
-  /// Like `LLVMInitializeNativeTarget` in C, which can't be called from here
-  pub func initialize_native_target() {
-    LLVMInitializeX86TargetInfo();
-    LLVMInitializeX86Target();
-    LLVMInitializeX86TargetMC();
-    LLVMInitializeX86AsmPrinter();
-  }
+/// Registers the X86 backend, needed before a target can be looked up or code written.
+/// Like `LLVMInitializeNativeTarget` in C, which can't be called from here
+pub func initialize_native_target() {
+  LLVMInitializeX86TargetInfo();
+  LLVMInitializeX86Target();
+  LLVMInitializeX86TargetMC();
+  LLVMInitializeX86AsmPrinter();
+}
 
-  /// The LLVM type of `value`
-  pub func type_of(&self, value: Value) -> Type {
-    return LLVMTypeOf(value);
-  }
+/// The LLVM type of `value`
+pub func type_of(&self, value: Value) -> Type {
+  return LLVMTypeOf(value);
+}
 
-  /// Adds C's `int main(int, char **)` and moves the builder into its first block
-  pub func build_entry(&self) {
-    let i32_type = self.context.int_type(32);
-    let ptr_type = self.context.ptr_type(AddressSpace::default());
-    let main_fn_type = i32_type.as_fn_type(&[i32_type, ptr_type], false);
-    let main_fn = self.module.add_function("main", main_fn_type, Linkage::External);
-    let entry_block = self.context.append_basic_block(main_fn, "entry_block");
-    self.builder.position_at_end(entry_block);
-  }
+/// Adds C's `int main(int, char **)` and moves the builder into its first block
+pub func build_entry(&self) {
+  let i32_type = self.context.int_type(32);
+  let ptr_type = self.context.ptr_type(AddressSpace::default());
+  let main_fn_type = i32_type.as_fn_type(&[i32_type, ptr_type], false);
+  let main_fn = self.module.add_function("main", main_fn_type, Linkage::External);
+  let entry_block = self.context.append_basic_block(main_fn, "entry_block");
+  self.builder.position_at_end(entry_block);
+}
 
-  /// C's `printf`, declared the first time it's needed
-  pub func load_print_fn(&self) -> Function {
-    return self.printf_function();
-  }
+/// C's `printf`, declared the first time it's needed
+pub func load_print_fn(&self) -> Function {
+  return self.printf_function();
+}
 
-  /// Calls the function `name` with `args`. Gives its result, `None` if it returns
-  /// nothing or there's no such function
-  pub func call_fn(&self, name: &String, args: &[Value]) -> Option<Value> {
-    let (fn, ty) = self.module.get_function(name) ?? return None;
+/// Calls the function `name` with `args`, for the call at `span`. Gives its
+/// result, `None` if it returns nothing
+pub func call_fn(&self, name: &String, args: &[Value], span: Span) -> Option<Value> {
+  let (fn, ty) = self.module.get_function(name) ?? self.bug("function '" + name + "' not found", span);
     let is_void = LLVMGetTypeKind(LLVMGetReturnType(ty)) == 0;
 
     let return_val_ref = LLVMBuildCall2(self.builder, ty, fn, args, args.len() as uint32, is_void ? "" : "call_" + name);

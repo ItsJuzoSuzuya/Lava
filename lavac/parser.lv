@@ -30,7 +30,7 @@ pub class Parser {
       if token.kind == TokenKind::Import {
         let mod = self.next_token();
         self.expect(TokenKind::Semicolon);
-        let imp = Import(mod.as_string());
+        let imp = Import(mod.to_string());
         imports.push(imp);
       }
     }
@@ -65,7 +65,7 @@ pub class Parser {
       TokenKind::Mut => { self.consume(); return self.parse_variable(true); }
       TokenKind::Print => { self.consume(); return self.parse_print(); }
       TokenKind::Return => { self.consume(); return self.parse_return(); }
-      TokenKind::Func | TokenKind::Class | TokenKind::Enum => { 
+      TokenKind::Func | TokenKind::Class | TokenKind::Enum | TokenKind::Trait | TokenKind::Impl => { 
         let decl = self.parse_declaration(visibility);
         let span = decl.span;
         return Statement(StmtKind::Declaration(decl), span); 
@@ -95,7 +95,7 @@ pub class Parser {
   }
 
   func parse_variable(mut &self, is_mut: bool) -> Statement {
-    let var = self.next_token().as_string();
+    let var = self.next_token().to_string();
     mut type: Option<TypeName> = None;
     if self.peek().kind == TokenKind::Colon {
       self.consume();
@@ -145,10 +145,12 @@ pub class Parser {
 
         Declaration(DeclarationType::Class(fields, methods), name.kind.to_string(), name.span, vis)
       }
+      TokenKind::Trait => self.parse_trait(vis)
+      TokenKind::Impl => self.parse_impl(vis)
       kind => {
         let name = self.parse_identifier();
         self.error(ParseError::FeatureNotImplemented("declaration of " + kind.to_string(), decl_ty.span));
-        Declaration(DeclarationType::Function([], Block(Vector(), None), None), name.kind.to_string(), name.span, vis)
+        Declaration(DeclarationType::Function([], None, None, None), name.kind.to_string(), name.span, vis)
       }
     }
   }
@@ -158,7 +160,6 @@ pub class Parser {
     if identifier.kind.to_string().is_upper()
       self.error(ParseError::FunctionUpperCase(identifier.kind.to_string(), identifier.span));
 
-    let name = parent is Some(p) ? p + "::" + identifier.kind.to_string() : identifier.kind.to_string();
     self.expect(TokenKind::LParen);
     let args = self.parse_args_def(parent);
     mut return_ty: Option<TypeName> = None;
@@ -166,9 +167,15 @@ pub class Parser {
       self.consume();
       return_ty = self.parse_type();
     }
-    self.expect(TokenKind::LBrace);
-    let block = self.parse_block();
-    return Declaration(DeclarationType::Function(args, block, return_ty), name, identifier.span, vis);
+    // Without a body, like a trait's `func show(&self) -> String;`
+    mut block: Option<Block> = None;
+    if self.peek().kind == TokenKind::Semicolon {
+      self.consume();
+    } else {
+      self.expect(TokenKind::LBrace);
+      block = self.parse_block();
+    }
+    return Declaration(DeclarationType::Function(args, block, return_ty, parent), identifier.kind.to_string(), identifier.span, vis);
   }
 
   func parse_args_def(mut &self, parent_ty: Option<String>) -> Vector<FuncArg> {
@@ -201,6 +208,61 @@ pub class Parser {
     }
     self.expect(TokenKind::RParen);
     return args;
+  }
+
+  pub func parse_trait(mut &self, vis: Visibility) -> Declaration {
+    let name = self.parse_identifier();
+    self.expect(TokenKind::LBrace);
+    mut methods = Vector<Declaration>();
+    while !self.peek().is_eof() && self.peek().kind != TokenKind::RBrace {
+      let token = self.next_token();
+      let fun_vis = match token.kind {
+        TokenKind::Pub => {
+          self.expect(TokenKind::Func);
+          Visibility::Public
+        }
+        TokenKind::Func => Visibility::Private
+        _ => {
+          self.error(ParseError::FunctionExpected("in trait", token));
+          Visibility::Private
+        }
+      };
+      // `self` in a trait is the type implementing it
+      methods.push(self.parse_function(fun_vis, "Self"));
+    }
+    self.expect(TokenKind::RBrace);
+    Declaration(DeclarationType::Trait(methods), name.kind.to_string(), name.span, vis)
+  }
+
+  pub func parse_impl(mut &self, vis: Visibility) -> Declaration {
+    let trait_name = self.next_token();
+    if trait_name.kind is not TokenKind::Identifier
+      self.error(ParseError::ExpectedIdentifier(trait_name));
+
+    self.expect(TokenKind::For);
+    let target = self.parse_type();
+
+    self.expect(TokenKind::LBrace);
+    mut methods = Vector<Declaration>();
+    while !self.peek().is_eof() && self.peek().kind != TokenKind::RBrace {
+      let token = self.next_token();
+      let fun_vis = match token.kind {
+        TokenKind::Pub => {
+          self.expect(TokenKind::Func);
+          Visibility::Public
+        }
+        TokenKind::Func => Visibility::Private
+        _ => {
+          self.error(ParseError::FunctionExpected("in impl", token));
+          Visibility::Private
+        }
+      };
+      // `self` in a trait is the type implementing it
+      methods.push(self.parse_function(fun_vis, target.type.to_string()));
+    }
+    self.expect(TokenKind::RBrace);
+
+    Declaration(DeclarationType::Impl(trait_name, target, methods), trait_name.to_string(), trait_name.span, vis)
   }
 
   pub func parse_expr(mut &self) -> Expression {
@@ -338,11 +400,11 @@ pub class Parser {
   func parse_name_or_call(mut &self) -> Expression {
     let name = self.next_token();
     if self.peek().kind != TokenKind::LParen
-      return Expression(ExprKind::Identifier(name.as_string()), name.span, Type::Void);
+      return Expression(ExprKind::Identifier(name.to_string()), name.span, Type::Void);
 
     self.consume(); // '('
     let args = self.parse_args();
-    return Expression(ExprKind::FunctionCall(name.as_string(), None, args), name.span, Type::Void);
+    return Expression(ExprKind::FunctionCall(name.to_string(), None, args), name.span, Type::Void);
   }
 
   func parse_identifier(mut &self) -> Expression {
@@ -353,7 +415,7 @@ pub class Parser {
       return Expression(ExprKind::Error, span, Type::Error);
     }
 
-    return Expression(ExprKind::Identifier(var.as_string()), span, Type::Void);
+    return Expression(ExprKind::Identifier(var.to_string()), span, Type::Void);
   }
 
   func parse_array(mut &self) -> Expression {
@@ -496,7 +558,7 @@ pub class Parser {
     }
 
     self.expect(TokenKind::Semicolon);
-    return Field(name.as_string(), ty, default);
+    return Field(name.to_string(), ty, default);
   }
 
   func parse_constructor(mut &self, cls: String, fields: &Vector<Field>, span: Span) -> Declaration {
@@ -509,9 +571,15 @@ pub class Parser {
         fields.filter((f) => f.default is None).map((f) => FuncArg(f.name, f.type)) +
         fields.filter((f) => f.default is Some).map((f) => FuncArg(f.name, f.type));
     }
+    
+    mut block: Option<Block> = None;
+    if self.peek().kind is TokenKind::LBrace {
+      self.consume(); // consume '{'
+      block = self.parse_block();
+    } else {
+      self.expect(TokenKind::Semicolon);
+    }
 
-    self.consume(); // consume '{'
-    let block = self.parse_block();
     return Declaration(DeclarationType::Construct(cls, params, block), cls, span, Visibility::Public);
   }
 

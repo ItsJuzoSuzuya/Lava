@@ -330,6 +330,7 @@ pub fn show_type(ty: &Type) -> String {
     match ty {
         Type::Unknown => "?".to_string(),
         Type::Void => "void".to_string(),
+        Type::Exit => "exit".to_string(),
         Type::Object(name) | Type::Class(name) | Type::Enum(name) | Type::Param(name) => name.clone(),
         Type::Generic { name, args } => {
             let args: Vec<String> = args.iter().map(show_type).collect();

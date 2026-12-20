@@ -1271,6 +1271,15 @@ impl Parser {
             return None;
         }
         self.consume(); // consume '->'
+        // `-> exit` for a function that never comes back. Only here `exit` is no
+        // name, so functions can still be called `exit`, like `process::exit`,
+        // whose module renames it
+        if let Token::Identifier(name) = &self.peek().0 {
+            if name == "exit" || self.renames.get("exit") == Some(name) {
+                self.consume();
+                return Some(Type::Exit);
+            }
+        }
         let ty = self.parse_type();
         Some(ty.0)
     }

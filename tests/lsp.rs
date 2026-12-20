@@ -761,6 +761,16 @@ fn copies_of_structs_are_marked() {
     assert!(hover(&mut client, 8, 10).contains("**copied here**"));
     assert!(hover(&mut client, 11, 8).contains("**not copied here**"));
 
+    // A borrow that's gone right away doesn't keep a variable from moving: `get(key) is None`,
+    // a binding that's only looked at, and a `??` whose value is cloned. The `let` keeps it
+    let borrowed = "import std::hashmap::{HashMap};\nfunc report(key: String) {\n  print(key);\n}\n\
+        func check(map: &HashMap<String, String>, key: String) {\n  if map.get(key) is None {\n    report(key);\n    return;\n  }\n\
+        \x20 if map.get(key) is Some(value) && value.len() > 3 {\n    report(key);\n    return;\n  }\n\
+        \x20 let copied = (map.get(key) ?? \"none\").clone();\n  report(key);\n}\n\
+        func keep(map: &HashMap<String, String>, key: String) {\n  let value = map.get(key);\n  report(key);\n}\n";
+    client.change(&main, 8, borrowed);
+    assert_eq!(hints(&mut client), vec![(18, 9)]);
+
     stop(client, dir);
 }
 

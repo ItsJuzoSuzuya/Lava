@@ -218,8 +218,8 @@ impl Declare for Declaration {
                 let fn_type = match return_type {
                     // A C string, copied into a String after the call, or a pointer that's an `Option`
                     Some(ty) if ty.is_string() || ctx.nullable_handle(ty) => ptr_ty.fn_type(&param_types, external.variadic),
+                    Some(Type::Exit) | None => ctx.context.void_type().fn_type(&param_types, external.variadic),
                     Some(ty) => ty.to_llvm(ctx).fn_type(&param_types, external.variadic),
-                    None => ctx.context.void_type().fn_type(&param_types, external.variadic),
                 };
                 // Calls use `fn_type`, the C function may be declared with other types already
                 let function = ctx.module.get_function(&external.symbol)
