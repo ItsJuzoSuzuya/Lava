@@ -65,7 +65,7 @@ pub class Parser {
       TokenKind::Mut => { self.consume(); return self.parse_variable(true); }
       TokenKind::Print => { self.consume(); return self.parse_print(); }
       TokenKind::Return => { self.consume(); return self.parse_return(); }
-      TokenKind::Func | TokenKind::Class | TokenKind::Enum | TokenKind::Trait | TokenKind::Impl => { 
+      TokenKind::Func | TokenKind::Class | TokenKind::Enum | TokenKind::Trait | TokenKind::Impl | TokenKind::Struct => { 
         let decl = self.parse_declaration(visibility);
         let span = decl.span;
         return Statement(StmtKind::Declaration(decl), span); 
@@ -137,16 +137,23 @@ pub class Parser {
   func parse_declaration(mut &self, vis: Visibility) -> Declaration {
     let decl_ty = self.next_token();
     match decl_ty.kind {
-      TokenKind::Func => self.parse_function(vis, None)
       TokenKind::Class => {
         let name = self.parse_identifier();
         self.expect(TokenKind::LBrace);
         let (fields, methods) = self.parse_class_body(name.kind.to_string());
 
-        Declaration(DeclarationType::Class(fields, methods), name.kind.to_string(), name.span, vis)
+        Declaration(DeclarationType::Class(fields, methods, false), name.kind.to_string(), name.span, vis)
+      }
+      TokenKind::Func => self.parse_function(vis, None)
+      TokenKind::Struct => {
+        let name = self.parse_identifier();
+        self.expect(TokenKind::LBrace);
+        let (fields, methods) = self.parse_class_body(name.kind.to_string());
+        Declaration(DeclarationType::Class(fields, methods, true), name.kind.to_string(), name.span, vis)
       }
       TokenKind::Trait => self.parse_trait(vis)
       TokenKind::Impl => self.parse_impl(vis)
+
       kind => {
         let name = self.parse_identifier();
         self.error(ParseError::FeatureNotImplemented("declaration of " + kind.to_string(), decl_ty.span));
@@ -180,17 +187,20 @@ pub class Parser {
 
   func parse_args_def(mut &self, parent_ty: Option<String>) -> Vector<FuncArg> {
     mut args = Vector<FuncArg>();
+    mut is_ref = false;
     while self.peek().kind != TokenKind::RParen && !self.peek().is_eof() {
       let ident = self.next_token();
       let kind = ident.kind;
       match kind {
         TokenKind::BAnd => {
+          is_ref = true;
           if self.peek().kind != TokenKind::SelfRef
             self.error(ParseError::UnexpectedToken(self.peek(), TokenKind::SelfRef));
         }
         TokenKind::SelfRef => {
           if parent_ty is Some(ty) {
-            args.push(FuncArg("self", TypeName(Type::Ref(shared(Type::Class(ty))), ident.span)));
+            let type = is_ref ? Type::Ref(shared(Type::Class(ty))) : Type::Class(ty);
+            args.push(FuncArg("self", TypeName(type, ident.span)));
             if self.peek().kind != TokenKind::RParen 
               self.expect(TokenKind::Comma);
           } else {
@@ -490,7 +500,7 @@ pub class Parser {
     return TypeName(type, span);
   }
 
-  // Parses a { } block. Doesnt consume the {.
+  /// Parses a `{ }` block. Doesnt consume the `{`.
   func parse_block(mut &self) -> Block {
     mut stmts: Vector<Statement> = Vector();
     while !self.peek().is_eof() && self.peek().kind != TokenKind::RBrace {
@@ -583,8 +593,8 @@ pub class Parser {
     return Declaration(DeclarationType::Construct(cls, params, block), cls, span, Visibility::Public);
   }
 
-  // The next token. Whatever the lexer can't read is recorded and skipped, the
-  // rest of the parser never sees it
+  /// The next token. Whatever the lexer can't read is recorded and skipped, the
+  /// rest of the parser never sees it
   func next_token(mut &self) -> Token {
     while true {
       match self.lexer.next_token() {

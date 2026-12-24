@@ -638,6 +638,37 @@ fn unknown_requests_get_an_error() {
 }
 
 #[test]
+fn go_to_definition_from_doc_links() {
+    let (mut client, dir, main, vector) = started("doc_links");
+    let doc = "/// See [`Point::double`], [`add`], [`Vector::push`] and [`vector::Vector`], not `add`, in [`Buffer`] of [`vector`].";
+    let source = format!("{}{}\nfunc documented() {{}}\n", MAIN, doc);
+    client.change(&main, 2, &source);
+    let line = MAIN.lines().count() as u64;
+    let col = |text: &str| doc.find(text).unwrap() as u64 + 3;
+
+    // Each link goes to what it names: a method, a function, a method and a class of another module
+    for (text, uri, target) in [("Point::double", &main, 7), ("[`add`]", &main, 12), ("Vector::push", &vector, 6), ("vector::Vector", &vector, 0),
+        ("[`vector`]", &vector, 0)] {
+        let found = client.result("textDocument/definition", at(&main, line, col(text)));
+        assert_eq!(&found["uri"], uri, "{}: {}", text, found);
+        assert_eq!(found["range"]["start"]["line"], target, "{}: {}", text, found);
+    }
+    // Not from the text around them, nor from `code` that isn't a link
+    assert_eq!(client.result("textDocument/definition", at(&main, line, 5)), Value::Null);
+    assert_eq!(client.result("textDocument/definition", at(&main, line, col("`add`,") - 2)), Value::Null);
+
+    // Hover shows what a link names, also something built in, which has nowhere to go to
+    let hover = client.result("textDocument/hover", at(&main, line, col("Point::double")));
+    assert!(hover["contents"]["value"].as_str().unwrap().contains("double(&self) -> int32"), "{}", hover);
+    let hover = client.result("textDocument/hover", at(&main, line, col("Buffer")));
+    assert!(hover["contents"]["value"].as_str().unwrap().contains("*built in*"), "{}", hover);
+    assert_eq!(client.result("textDocument/definition", at(&main, line, col("Buffer"))), Value::Null);
+    assert_eq!(client.result("textDocument/hover", at(&main, line, 5)), Value::Null);
+
+    stop(client, dir);
+}
+
+#[test]
 fn impl_blocks_in_symbols_and_completion() {
     let (mut client, dir, main, _) = started("impl_blocks");
     let source = format!("{}impl String {{\n  pub func shout(&self) -> String {{\n    return self.concat(\"!\");\n  }}\n}}\nlet s = \"hi\";\nprint(s.shout());\n", MAIN);

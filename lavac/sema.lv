@@ -8,6 +8,8 @@ import span;
 import diagnostic;
 import std::option::{Option};
 import declaration;
+import symbols;
+import std::mem::{replace};
 
 pub class Sema {
   pub errors: &Vector<SemanticError>;
@@ -21,88 +23,125 @@ pub class Sema {
   current_class: Option<String> = None;
   init_params: Option<Vector<FuncArg>> = None;
 
-  pub func declare(mut &self, mut ast: &Vector<Statement>) {
+  /// The first pass of sema: declares every [`Declaration`] in `ast`, so each one
+  /// can use the others, also ones further down or in other modules.
+  pub func declare(mut &self, ast: &Vector<Statement>) {
     ast.for_each((stmt) => {
-      if stmt.kind is StmtKind::Declaration(dec) 
+      if stmt.kind is StmtKind::Declaration(dec)
         self.declare_decl(dec);
     });
+  }
 
+  /// The second pass of sema: checks that the types written in the declarations
+  /// of `ast` exist, see [`Sema::check_decl_ty`]. Every module has to be declared before.
+  pub func check_signatures(mut &self, mut ast: &Vector<Statement>) {
     for stmt in ast {
-      if stmt.kind is StmtKind::Declaration(dec) 
+      if stmt.kind is StmtKind::Declaration(dec)
         self.check_decl_ty(dec.ty);
     }
   }
-
+  
+  /// Declares `decl`, splitting the logic by its [`DeclarationType`].
+  /// See [`Sema::declare_class`], [`Sema::declare_function`] etc. 
   func declare_decl(mut &self, decl: &Declaration) {
     match decl.ty {
-      DeclarationType::Function(args, _, return_ty, _) => {
-        let name = decl.full_name();
-        if self.functions.get(name) is Some {
-          self.error(SemanticError::DeclarationExistsAlready("function", name, decl.span));
-          return;
-        }
-        let ty = return_ty is Some(ty) ? ty.type : Type::Void;
-        self.functions.set(name, SemaFunction(ty, args.map((a) => a.type.type), decl.vis))
-      }
-      DeclarationType::Class(fields, methods) => {
-        if self.classes.get(decl.name) is Some {
-          self.error(SemanticError::DeclarationExistsAlready("class", decl.name, decl.span));
-          return;
-        }
-        if methods.find((m) => m.name == decl.name) is None
-          self.functions.set(decl.name, SemaFunction(Type::Class(decl.name), fields.map((f) => f.type.type), decl.vis));
-
-        self.classes.set(decl.name, SemaClass(fields.clone()));
-        methods.for_each((m) => self.declare_decl(m));
-      }
-      DeclarationType::Construct(cls, args, _) => {
-        if self.functions.get(cls) is Some {
-          self.error(SemanticError::DeclarationExistsAlready("function", decl.name, decl.span));
-          return;
-        }
-        self.functions.set(decl.name, SemaFunction(Type::Class(cls), args.map((a) => a.type.type), decl.vis))
-      }
-      DeclarationType::Trait(methods) => {
-        if self.traits.get(decl.name) is Some {
-          self.error(SemanticError::DeclarationExistsAlready("trait", decl.name, decl.span));
-          return;
-        }
-        // Its methods aren't functions of their own, each impl declares them
-        self.traits.set(decl.name, SemaTrait(methods));
-      }
-      DeclarationType::Impl(trait_name, target, methods) => {
-        let tn = trait_name.to_string();
-        if self.traits.get(tn) is None {
-          self.unknown_trait(tn, trait_name.span);
-          return;
-        }
-
-        let t = target.type.to_string();
-        if self.classes.get(t) is None {
-          self.unknown_class(t, target.span);
-          return;
-        }
-
-        if self.impls.get(t) is Some(existing) && existing.contains(tn) {
-          self.duplicate_impl(tn, t, trait_name.span);
-          return;
-        }
-
-        mut traits = (self.impls.get(t) ?? Vector<String>()).clone();
-        traits.push(tn);
-        self.impls.set(t, traits);
-
-        for method in methods {
-          if self.functions.get(method.full_name()) is Some {
-            self.duplicate_method(method.full_name(), method.span);
-            continue;
-          }
-          self.declare_decl(method);
-        }
-
-      }
+      DeclarationType::Class => self.declare_class(decl)
+      DeclarationType::Construct => self.declare_constructor(decl)
+      DeclarationType::Function => self.declare_function(decl)
+      DeclarationType::Impl => self.declare_impl(decl)
+      DeclarationType::Trait => self.declare_trait(decl)
     }
-     
+  }
+
+  /// Store the classes `fields` in [`Sema::classes`] and declares its methods.
+  ///
+  /// # Errors
+  /// - [`SemanticError::DeclarationExistsAlready`] if a class with its name exists already
+  func declare_class(mut &self, decl: &Declaration is Class) {
+    decl.ty bind DeclarationType::Class(fields, methods, copies);
+
+    if self.classes.get(decl.name) is Some {
+      self.error(SemanticError::DeclarationExistsAlready("class", decl.name, decl.span));
+      return;
+    }
+
+    if methods.find((m) => m.name == decl.name) is None
+      self.functions.set(decl.name, SemaFunction(Type::Class(decl.name), fields.map((f) => f.type.type), decl.vis));
+
+    self.classes.set(decl.name, SemaClass(fields.clone(), copies));
+    methods.for_each((m) => self.declare_decl(m));
+  }
+  
+  /// Declares the `Constructor` of a class or struct as a function named after
+  /// `target`, like `Vector()` or `MyClass()`.
+  ///
+  /// # Errors
+  /// - [`SemanticError::DeclarationExistsAlready`] if a function with that name exists already.
+  func declare_constructor(mut &self, decl: &Declaration is Construct) {
+    decl.ty bind DeclarationType::Construct(target, args, _);
+    if self.functions.get(target) is Some {
+      self.error(SemanticError::DeclarationExistsAlready("function", decl.name, decl.span));
+      return;
+    }
+    self.functions.set(decl.name, SemaFunction(Type::Class(target), args.map((a) => a.type.type), decl.vis))
+  }
+
+  /// Store the functions `return_ty`, its `args` types and its [`Visibility`]
+  /// in [`Sema::functions`]. When the return type is undefined we use [`Type::Void`].
+  ///
+  /// # Errors
+  /// - [`SemanticError::DeclarationExistsAlready`] if a function with that name exists already.
+  func declare_function(mut &self, decl: &Declaration is Function) {
+    decl.ty bind DeclarationType::Function(args, _, return_ty, _);
+    let name = decl.full_name();
+    if self.functions.get(name) is Some {
+      self.error(SemanticError::DeclarationExistsAlready("function", name, decl.span));
+      return;
+    }
+    let ty = return_ty is Some(ty) ? ty.type : Type::Void;
+    self.functions.set(name, SemaFunction(ty, args.map((a) => a.type.type), decl.vis))
+  }
+
+  func declare_impl(mut &self, decl: &Declaration is Impl) {
+    decl.ty bind DeclarationType::Impl(trait_name, target, methods);
+    let tn = trait_name.to_string();
+    if self.traits.get(tn) is None {
+      self.unknown_trait(tn, trait_name.span);
+      return;
+    }
+
+    let t = target.type.to_string();
+    if self.classes.get(t) is None {
+      self.unknown_class(t, target.span);
+      return;
+    }
+
+    if self.impls.get(t) is Some(existing) && existing.contains(tn) {
+      self.duplicate_impl(tn, t, trait_name.span);
+      return;
+    }
+
+    mut traits = (self.impls.get(t) ?? Vector<String>()).clone();
+    traits.push(tn);
+    self.impls.set(t, traits);
+
+    for method in methods {
+      if self.functions.get(method.full_name()) is Some {
+        self.duplicate_method(method.full_name(), method.span);
+        continue;
+      }
+      self.declare_decl(method);
+    }
+  }
+
+  func declare_trait(mut &self, decl: &Declaration is Trait) {
+    decl.ty bind DeclarationType::Trait(methods);
+    if self.traits.get(decl.name) is Some {
+      self.error(SemanticError::DeclarationExistsAlready("trait", decl.name, decl.span));
+      return;
+    }
+    // Its methods aren't functions of their own, each impl declares them
+    self.traits.set(decl.name, SemaTrait(methods));
   }
 
   pub func check(mut &self, mut ast: &Vector<Statement>) {
@@ -187,7 +226,11 @@ pub class Sema {
           expr.ty = Type::Error;
         }
       },
-      ExprKind::FunctionCall => self.check_call(expr),
+      ExprKind::FunctionCall(method, _, _) => {
+        self.check_call(expr);
+        if expr.ty is Type::Array(_, length) && method == "len" 
+          expr.kind = ExprKind::IntLiteral(length);
+      }
       ExprKind::FieldAccess => self.check_access(expr),
 
       ExprKind::BinaryExpr(lhs, op, rhs) => {
@@ -272,8 +315,8 @@ pub class Sema {
 
         self.fn_ctx = outer;
       },
-      DeclarationType::Class(fields, methods) => {
-        /// Get init params from Constructor parameters
+      DeclarationType::Class(fields, methods, copies) => {
+        // Get init params from `Constructor` parameters
         mut init_params = Vector<FuncArg>();
         if methods.find((m) => m.ty is DeclarationType::Construct) is Some(constructor) 
           && constructor.ty is DeclarationType::Construct(_, params, _) {
@@ -351,7 +394,11 @@ pub class Sema {
     }
   }
 
-  func check_decl_ty(mut &self, mut ty: &DeclarationType) {
+  /// Checks that every type written in a [`Declaration`] exists: its parameter and
+  /// return types, its fields, and those of its methods.
+  ///
+  /// The body isn't checked against `return_ty` here, that's [`Sema::check_decl`]. 
+  pub func check_decl_ty(mut &self, mut ty: &DeclarationType) {
     match ty {
       DeclarationType::Function(args, _, return_ty, _) => {
         for arg in args {
@@ -363,7 +410,7 @@ pub class Sema {
         if return_ty is Some(ty)
           self.check_type(ty);
         }
-      DeclarationType::Class(fields, methods) => {
+      DeclarationType::Class(fields, methods, copies) => {
         for f in fields {
           self.check_type(f.type);
         }
@@ -391,61 +438,59 @@ pub class Sema {
 
   func check_call(mut &self, mut expr: &Expression is FunctionCall) {
     expr.kind bind ExprKind::FunctionCall(method, receiver, args);
+    receiver bind Some(rec) ?? return self.check_function(expr, method);
 
-    mut owner = "";
-    let method_fn = match receiver {
-      Some(rec) => {
-        self.check_expr(rec);
-        owner = match rec.ty {
-          Type::Ref(inner) => inner.to_string()
-          other => other.to_string()
-        };
-        
-        match rec.ty {
-          Type::Error => {
-            expr.ty = Type::Error;
-            return;
-          },
-          Type::Array(_, length) => {
-            if method == "len" {
-              expr.kind = ExprKind::IntLiteral(length);
-              expr.ty = Type::Int(32, false);
-              method = "Array::len";
-              return;
-            } else {
-              self.unknown_method(rec.ty, method, expr.span);
-              expr.ty = Type::Error;
-              return;
-            }
-          }
-          _ => owner + "::" + method
-        }
+    self.check_expr(rec);
+    
+    if rec.ty is Type::Array(_, length) {
+      if method == "len" {
+        expr.kind = ExprKind::IntLiteral(length);
+        expr.ty = Type::Int(32, false);
+      } else {
+        self.unknown_method(rec.ty, method, expr.span);
+        expr.ty = Type::Error;
       }
-      None => method
-    };
+      return;
+    }
+    
+    let full_name = self.function_name(expr);
+    self.check_function(expr, full_name);
+  }
+
+  func check_function(mut &self, mut expr: &Expression is FunctionCall, func_name: String) {
+    expr.kind bind ExprKind::FunctionCall(method, receiver, args);
 
     let skip: uint64 = receiver is Some ? 1 : 0;
-    match self.functions.get(method_fn) {
+    let owner = func_name.split(':')[0];
+    match self.functions.get(func_name) {
       Some(function) => {
-        if self.current_class is Some(cls) && owner != cls && function.vis is Visibility::Private 
-          self.error(SemanticError::PrivateFunctionCall(method_fn, expr.span));
+        if function.vis is Visibility::Private && self.current_class is Some(cls) && owner != cls 
+          self.error(SemanticError::PrivateFunctionCall(func_name, expr.span));
 
         if args.len() + skip != function.args.len() {
-          self.error(SemanticError::WrongArgCount(method_fn, function.args.len() - skip, args.len(), expr.span));
+          self.error(SemanticError::WrongArgCount(func_name, function.args.len() - skip, args.len(), expr.span));
           expr.ty = Type::Error;
           return;
         }
 
+        if receiver is Some(rec) {
+          let wants = function.args[0];
+          if wants is Type::Ref && rec.ty is not Type::Ref {
+            rec.kind = ExprKind::Ref(rec.clone());
+            rec.ty = wants;
+          } 
+        }
+
         mut i: uint64 = 0;
         while i < args.len() {
-          self.check_as(args[i], function.args[i+skip].clone(), "at argument " + (i+1).to_string() + " of '" + method_fn + "'");
+          self.check_as(args[i], function.args[i+skip].clone(), "at argument " + (i+1).to_string() + " of '" + func_name + "'");
           i += 1;
         }
         expr.ty = function.ret;
-        method = method_fn;
+        method = func_name;
       }
       None => {
-        self.error(SemanticError::UndefinedFunction(None, method_fn, expr.span));
+        self.error(SemanticError::UndefinedFunction(None, func_name, expr.span));
         expr.ty = Type::Error;
       }
     };
@@ -510,14 +555,14 @@ pub class Sema {
     expr.ty = Type::Array(shared(values[0].ty), values.len() as uint32);
   }
 
-  // Reports a class in `type_name` that doesn't exist, also inside an array like
-  // `Bogus[3]`, and makes it `Type::Error`, so its uses don't give more errors
+  /// Reports a class in `type_name` that doesn't exist, also inside an array like
+  /// `Bogus[3]`, and makes it [`Type::Error`], so its uses don't give more errors
   func check_type(mut &self, mut type_name: &TypeName) {
     if !self.type_exists(type_name.type, type_name.span)
       type_name.type = Type::Error;
   }
 
-  // Whether every class `type` names exists. The ones that don't are reported at `span`
+  /// Whether every class `type` names exists. The ones that don't are reported at `span`
   func type_exists(mut &self, type: &Type, span: Span) -> bool {
     match type {
       Type::Array(elem, _) => return self.type_exists(elem, span),
@@ -591,6 +636,17 @@ pub class Sema {
     }
   }
 
+  func function_name(&self, expr: &Expression is FunctionCall) -> String {
+    expr.kind bind ExprKind::FunctionCall(method, receiver, _);
+    match receiver {
+      Some(rec) => {
+        let owner = rec.ty.deref().to_string();
+        return owner + "::" + method;
+      }
+      None => return method
+    };
+  }
+
   func unknown_method(mut &self, ty: Type, method: String, span: Span) {
     self.error(SemanticError::UndefinedFunction(ty, method, span));
   }
@@ -619,9 +675,15 @@ pub class Sema {
     self.error(SemanticError::DuplicateMethod(method, span));
   }
 
-  // Checks `expr`, which has to have the type `expected`, like the value of `let x: uint8 = ...`
+  /// Checks `expr`, which has to have the type `expected`, like the value of `let x: uint8 = ...`
   func check_as(mut &self, mut expr: &Expression, expected: Type, context: String) {
     self.check_expr(expr, expected);
+    if expr.ty is Type::Ref(inner) && inner.get() == expected && expected is Type::Class(name) &&
+      self.classes.get(name) is Some(cls) && cls.copies {
+        let inner = replace(expr, Expression(ExprKind::Error, expr.span, Type::Error));
+        expr.kind = ExprKind::Copy(unique(inner));
+    }
+
     if expected.conflicts(expr.ty)
       self.error(SemanticError::TypeMismatch(expr.ty, expected, context, expr.span));
   }
@@ -644,39 +706,3 @@ pub class Sema {
     self.errors.push(err);
   }
 }
-
-pub struct SemaVariable {
-  pub ty: Type;
-  pub is_mut: bool;
-}
-
-pub class SemaFunction {
-  pub ret: Type;
-  pub args: Vector<Type>;
-  pub vis: Visibility;
-}
-
-pub class SemaClass {
-  pub fields: Vector<Field>;
-}
-
-pub class SemaTrait {
-  pub methods: &Vector<Declaration>;
-}
-
-pub class SemaFunctionCall {
-  pub ty: Type;
-  pub args: Vector<Expression>;
-}
-
-pub class Scope {
-  pub variables: HashMap<String, SemaVariable> = HashMap();
-}
-
-pub class FunctionCtx {
-  pub scopes: Vector<Scope> = [Scope()];
-  pub return_type: Type = ty;
-
-  Constructor(ty: Type);
-}
-

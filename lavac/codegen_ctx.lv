@@ -18,9 +18,9 @@ pub class CodegenContext {
   pub module: Module = context.create_module("mod");
   /// The variables by name, innermost scope last
   pub scopes: Vector<HashMap<String, Variable>> = [HashMap()];
-  /// The field names of each class, in order, for `field_index`
+  /// The field names of each class, in order, for [`CodegenContext::field_index`]
   pub class_fields: HashMap<String, Vector<String>> = HashMap();
-  /// The file of the module being generated and its text, for `bug`
+  /// The file of the module being generated and its text, for [`CodegenContext::bug`]
   pub file: Path = Path("");
   pub source: String = "";
 
@@ -41,7 +41,7 @@ pub class CodegenContext {
     self.scopes.remove(self.scopes.len() -1);
   }
 
-  /// A struct value of type `ty` with every field undefined, filled with `build_insertvalue`
+  /// A struct value of type `ty` with every field undefined, filled with [`Builder::build_insertvalue`]
   pub func build_struct(&self, ty: Type) -> Value {
     return LLVMGetUndef(ty);
   }
@@ -159,4 +159,14 @@ pub func call_fn(&self, name: &String, args: &[Value], span: Span) -> Option<Val
     let printf_fn_ty = self.context.int_type(32).as_fn_type(&[self.context.ptr_type(AddressSpace::default())], true);
     return LLVMAddFunction(self.module, "printf", printf_fn_ty);
   }
+}
+
+/// A variable of the compiled program as codegen keeps it
+pub struct Variable {
+  /// Where it's stored, the `ptr` from [`Builder::build_alloca`]
+  pub address: Value;
+  /// The LLVM type of its value, what [`Builder::build_load`] reads from `address`
+  pub llvm_type: Type;
+  pub ty: Type;
+  pub is_mut: bool;
 }

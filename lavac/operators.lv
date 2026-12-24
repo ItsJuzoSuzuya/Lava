@@ -2,6 +2,7 @@ import token;
 import type;
 import std::option::{Option};
 import std::string::{Print};
+import std::vector::{Vector};
 
 pub enum BinaryOp {
   Add, Sub, Mul, Div, Rem,
@@ -25,7 +26,7 @@ pub enum BinaryOp {
     }
   }
 
-  // The type `lhs op rhs` gives, `None` if the operator doesn't work on these types
+  /// The type `lhs op rhs` gives, `None` if the operator doesn't work on these types
   pub func result_type(&self, lhs: Type, rhs: Type) -> Option<Type> {
     match self {
       // arithmetic: two numbers give a number
@@ -85,5 +86,40 @@ impl Print for UnaryOp {
       UnaryOp::Negation => "-"
       UnaryOp::Ref => "&"
     }
+  }
+}
+
+pub enum Precedence {
+  Equality,
+  Comparision,
+  Sum,
+  Product,
+  Unary,
+  Primary
+
+  pub func next(&self) -> Precedence {
+    match self {
+      Precedence::Equality => Precedence::Comparision,
+      Precedence::Comparision => Precedence::Sum,
+      Precedence::Sum => Precedence::Product,
+      Precedence::Product => Precedence::Unary,
+      Precedence::Unary => Precedence::Primary
+      Precedence::Primary => panic("There is no lower precidence than 'Primary'")
+    }
+  }
+
+  pub func has(&self, op: TokenKind) -> bool {
+    return self.operations() is Some(ops) && ops.contains(op);
+  }
+
+  func operations(&self) -> Option<Vector<TokenKind>> {
+    match self {
+      Precedence::Equality => [TokenKind::EqEq, TokenKind::NotEq],
+      Precedence::Comparision => [TokenKind::Gt, TokenKind::GtEq, TokenKind::Lt, TokenKind::LtEq],
+      Precedence::Sum => [TokenKind::Plus, TokenKind::Minus],
+      Precedence::Product => [TokenKind::Multiply, TokenKind::Divide, TokenKind::Percent],
+      Precedence::Unary => [TokenKind::Bang, TokenKind::Minus, TokenKind::BAnd],
+      _ => None
+    };
   }
 }

@@ -1,0 +1,22 @@
+// std::mem: working with the place a value is stored in.
+//
+//   import std::mem::{replace};
+//
+//   func wrap(mut expr: &Expr) {
+//     let inner = replace(expr, Expr(Kind::Empty));
+//     expr.kind = Kind::Wrapped(unique(inner));
+//   }
+
+/// Puts `value` into `place` and gives back what was there before, without
+/// copying either. A way to move something out of a `&`, which a plain
+/// `let old = place;` can't, as `place` would be left empty.
+///
+/// ```lava
+/// mut user = User("ann");
+/// let old = replace(&user.name, "bob");   // old is "ann", user.name is "bob"
+/// ```
+///
+/// The compiler generates its body.
+pub func replace<T>(mut place: &T, value: T) -> T {
+  panic("std::mem::replace is built into the compiler");
+}

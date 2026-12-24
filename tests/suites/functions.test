@@ -477,6 +477,77 @@ if b.kind is Kind::Call(_) {
 --- error
 'call_arg' needs 'b.kind' to be 'Call' here
 
+=== a branch that returns doesn't make a checked argument unknown after it
+import std::option::{Option};
+enum Kind {
+  Call => Option<int32>,
+  Name => String,
+}
+class Node {
+  pub kind: Kind = kind;
+  Constructor(kind: Kind);
+}
+func call_arg(mut n: &Node is Call) -> int32 {
+  n.kind bind Kind::Call(arg);
+  return arg ?? 0;
+}
+func rename(mut n: &Node) -> int32 {
+  n.kind = Kind::Name("x");
+  return -1;
+}
+func by_if(mut n: &Node is Call, big: bool) -> int32 {
+  if big {
+    n.kind = Kind::Name("big");
+    return 100;
+  }
+  return call_arg(n);
+}
+func by_bind(mut n: &Node is Call) -> int32 {
+  n.kind bind Kind::Call(arg);
+  arg bind Some(_) ?? return rename(n);
+  return call_arg(n);
+}
+// `print` looks at its value's type first, that doesn't change what's known
+func show(mut n: &Node is Call) {
+  print(call_arg(n));
+}
+mut b = Node(Kind::Call(Some(7)));
+if b.kind is Kind::Call
+  print(by_if(&b, false));
+if b.kind is Kind::Call
+  print(by_bind(&b));
+if b.kind is Kind::Call
+  show(&b);
+mut c = Node(Kind::Call(None));
+if c.kind is Kind::Call
+  print(by_bind(&c));
+--- output
+7
+7
+7
+-1
+
+=== a branch that goes on makes a checked argument unknown after it
+enum Kind {
+  Call => int32,
+  Name => String,
+}
+class Node {
+  pub kind: Kind = kind;
+  Constructor(kind: Kind);
+}
+func call_arg(n: &Node is Call) -> int32 {
+  n.kind bind Kind::Call(arg);
+  return arg;
+}
+func check(mut n: &Node is Call, big: bool) -> int32 {
+  if big
+    n.kind = Kind::Name("big");
+  return call_arg(n);
+}
+--- error
+'call_arg' needs 'n.kind' to be 'Call' here
+
 === a loop can't rely on a checked argument it changes
 enum Kind {
   Call => int32,

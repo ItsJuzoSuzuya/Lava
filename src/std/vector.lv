@@ -10,15 +10,15 @@
 import std::option::{Option};
 import std::iterable::{Iterator, Iterable};
 
-// A list that grows as needed, its elements are next to each other in memory.
+/// A list that grows as needed, its elements are stored next to each other in a [`Buffer`].
 pub class Vector<T> {
   data: Buffer<T> = Buffer<T>(4);
   length: uint64 = 0;
 
   Constructor();
 
-  // `count` elements, each the default value of `T`, like `Vector<Bucket>(16)`.
-  // Only for an element type with a default, see `std::default`.
+  /// `count` elements, each the default value of `T`, like `Vector<Bucket>(16)`.
+  /// Only for an element type with a default, see [`std::default`].
   Constructor(count: uint64) {
     mut i: uint64 = 0;
     while i < count {
@@ -27,7 +27,7 @@ pub class Vector<T> {
     }
   }
 
-  // Adds `item` at the end.
+  /// Adds `item` at the end.
   pub func push(mut &self, item: T) {
     self.grow_if_full();
     self.data.set(self.length, item);

@@ -11,6 +11,7 @@ import std::option::{Option};
 import std::path::{Path};
 import sema;
 import diagnostic;
+import span;
 
 pub class Program {
   pub context: CodegenContext;
@@ -35,6 +36,9 @@ pub class Program {
     mut sema = Sema(&sema_errs);
     for ast in asts {
       sema.declare(ast);
+    }
+    for ast in asts {
+      sema.check_signatures(ast);
     }
     mut i: uint64 = 0;
     while i < asts.len() {
@@ -106,7 +110,7 @@ pub class Program {
     return Err(diagnostics);
   }
 
-  // Links the object file `object` into the executable `executable`
+  /// Links the object file `object` into the executable `executable`
   func link(&self, object: &Path, executable: &Path) -> Result<Path, String> {
     let command = "cc " + object.to_string() + " -o " + executable.to_string();
     return match process::run(command) {

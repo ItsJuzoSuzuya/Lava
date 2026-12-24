@@ -106,7 +106,7 @@ impl Codegen for Statement {
       StmtKind::Declaration(decl) => {
         match decl.ty {
           DeclarationType::Function => self.codegen_function(ctx, decl)
-          DeclarationType::Class(fields, methods) => {
+          DeclarationType::Class(fields, methods, copies) => {
             ctx.context.create_struct(decl.name, fields.map((f) => f.type.type.to_llvm(ctx)));
             ctx.class_fields.set(decl.name, fields.map((f) => f.name));
             if methods.find((m) => m.ty is DeclarationType::Construct) is None {

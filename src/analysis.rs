@@ -590,6 +590,65 @@ impl Index {
         })
     }
 
+    /// The definition a doc link like [`Lexer`] or [`Lexer::next`] names, if
+    /// `line`, `col` of `file` is inside one in a `///` comment.
+    pub fn doc_link_at(&self, file: usize, line: usize, col: usize) -> Option<usize> {
+        let text = self.files[file].line(line);
+        let start = text.iter().position(|c| !c.is_whitespace())?;
+        if !text[start..].starts_with(&['/', '/', '/']) {
+            return None;
+        }
+        // From the [` before the position to the first `] after that
+        let open = (0..=col.min(text.len().saturating_sub(1))).rev().find(|&i| text[i..].starts_with(&['[', '`']))?;
+        let close = (open + 2..text.len()).find(|&i| text[i..].starts_with(&['`', ']']))?;
+        if col > close + 1 {
+            return None;
+        }
+        let path: String = text[open + 2..close].iter().collect();
+        let path = path.trim().trim_end_matches("()");
+        self.item_named(file, path).or_else(|| self.module_named(path))
+    }
+
+    /// The module `path` names, like `std::default`, or `default` for it if
+    /// no module is named exactly so.
+    fn module_named(&self, path: &str) -> Option<usize> {
+        let suffix = format!("::{}", path);
+        self.key(&format!("module:{}", path))
+            .or_else(|| self.defs.iter().position(|d| d.kind == DefKind::Module && d.name.ends_with(&suffix)))
+    }
+
+    /// The item `path` names in `file`: a top-level one like `Lexer`, a member
+    /// of a type or trait like `Lexer::next`, or one of a module like `token::Token`.
+    fn item_named(&self, file: usize, path: &str) -> Option<usize> {
+        // The name a definition is written with, `next` for a method `Lexer.next`
+        let plain = |d: usize| {
+            let name = self.defs[d].name.as_str();
+            let name = name.split('@').next().unwrap_or(name);
+            name.rsplit("::").next().unwrap_or(name).rsplit('.').next().unwrap_or(name).to_string()
+        };
+        let top_level = |d: usize| matches!(self.defs[d].kind, DefKind::Function | DefKind::Class | DefKind::Enum | DefKind::Trait);
+        let Some((owner, member)) = path.rsplit_once("::") else {
+            // What the file sees first, then anything of the program with that name
+            return self.globals_for(file).into_iter().find(|&d| top_level(d) && plain(d) == path)
+                .or_else(|| (0..self.defs.len()).find(|&d| top_level(d) && self.defs[d].file.is_some() && plain(d) == path))
+                // Part of the language, like `Buffer` or `print`: shown on hover, nowhere to go to
+                .or_else(|| self.key(&format!("builtin:{}", path)));
+        };
+        // The type the file sees first, like the `Vector` it imports over another one
+        let owner_def = self.item_named(file, owner).filter(|&d| matches!(self.defs[d].kind, DefKind::Class | DefKind::Enum | DefKind::Trait))
+            .or_else(|| self.type_named(file, owner))
+            .or_else(|| self.key(&format!("trait:{}", owner)));
+        if let Some(owner_def) = owner_def {
+            return (0..self.defs.len()).find(|&d| self.defs[d].container == Some(owner_def) && plain(d) == member);
+        }
+        // A module's item: `owner` is the module, like `token` or `std::path`. One
+        // named exactly so first, then one ending so, like `std::vector` for `vector`
+        let module = owner.rsplit("::").next().unwrap_or(owner);
+        let in_module = |exact: bool| (0..self.defs.len()).find(|&d| top_level(d) && plain(d) == member
+            && self.defs[d].file.is_some_and(|f| if exact { self.files[f].name == owner } else { self.files[f].name.rsplit("::").next() == Some(module) }));
+        in_module(true).or_else(|| in_module(false))
+    }
+
     /// The template definition of the instance `decl` of a generic.
     fn template_of(&self, decl: &Declaration) -> Option<usize> {
         match &decl.kind {

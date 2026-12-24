@@ -27,11 +27,6 @@ pub struct Diagnostic {
   }
 }
 
-pub struct Location {
-  pub file: Path;
-  pub span: Span;
-}
-
 impl Print for Location {
   pub func to_string(&self) -> String {
     let span = self.span.clone();
@@ -56,21 +51,6 @@ pub enum CompileError {
       CompileError::CompilationFailure(message) => "An error occured while compiling: " + message
       CompileError::LinkingFailure(message) => "An error occured while linking: " + message
       CompileError::Internal(message) => "internal compiler error: " + message
-    }
-  }
-}
-
-pub enum CodegenError {
-  MissingValue => {
-    ty: String,
-    span: Span
-  },
-  UndefinedVariable => String
-
-  pub func message(&self) -> String {
-    match self {
-      CodegenError::MissingValue(ty, _) => "internal error: an expression of type " + ty + " gave no value",
-      CodegenError::UndefinedVariable(name) => "Use of undefined variable: " + name,
     }
   }
 }
@@ -112,14 +92,14 @@ pub enum ParseError {
       ParseError::ExpectedIntegerLiteral(_) => "Expected an integer literal"
       ParseError::ExpectedType(token) => "Expected 'type' but got '" + token.to_string() + "'"
       ParseError::FeatureNotImplemented(feature, _) => feature + " is not implemented yet!"
-      ParseError::FunctionExpected(context, got) => "Expected a function " + context + " but got '" + got.kind.to_string() + "'"
+      ParseError::FunctionExpected(context, got) => "Expected a function " + context + " but got '" + got.to_string() + "'"
       ParseError::FunctionUpperCase(function, _) => "'" + function + "' is upper case. Upper case functions are reserved for Constructors!"
-      ParseError::InvalidBinaryOperation(token) => "Provided an invalid token as operator for binary expression: " + token.kind.to_string()
+      ParseError::InvalidBinaryOperation(token) => "Provided an invalid token as operator for binary expression: " + token.to_string()
       ParseError::Lex(err) => "Lexing failed: " + err.message()
       ParseError::SelfNotAllowed(_) => "'self' is only allowed inside class functions",
       ParseError::StatementNotAllowed(context, _) => "This statement is not allowed " + context
       ParseError::UnexpectedEOF(_) => "Unexpected end of file" 
-      ParseError::UnexpectedToken(got, expected) => "Unexpected token: '" + got.kind.to_string() + "', expected: '"  + expected.to_string() + "'"
+      ParseError::UnexpectedToken(got, expected) => "Unexpected token: '" + got.to_string() + "', expected: '"  + expected.to_string() + "'"
     }
   }
 

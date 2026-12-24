@@ -1590,11 +1590,13 @@ impl Sema {
         };
 
         // Runs when the value doesn't match, before the names exist. It leaves,
-        // so what it moves is still there in the code after the `bind`
+        // so what it moves is still there in the code after the `bind`, and
+        // what it makes unknown, like with `?? return check(expr)`, still known
         if let Some(otherwise) = otherwise {
             let prev_scope = self.scope.clone();
             let prev_borrowed = self.borrowed.clone();
             let moved_before = self.moved.clone();
+            let known_before = self.known.clone();
             self.check_value_block(otherwise, None, "bind", span);
             if !self.block_leaves(otherwise) {
                 diagnostic::throw(
@@ -1605,6 +1607,7 @@ impl Sema {
             self.scope = prev_scope;
             self.borrowed = prev_borrowed;
             self.moved = moved_before;
+            self.known = known_before;
         }
 
         self.pattern_owner = self.owner_of(value);
@@ -4325,9 +4328,10 @@ impl Sema {
             }
             let value_ty = result.is_some().then_some(&mut result_ty);
             self.check_value_block(&mut arm.block, value_ty, "arm", &arm.span);
-            known_after.retain(|path, variant| self.known.get(path) == Some(variant));
-            // Variables declared in the arm are gone afterwards, and an arm leaving the function never gets there
+            // Variables declared in the arm are gone afterwards, and an arm leaving the function never gets there,
+            // so what it made unknown, like with `?? return check(expr)`, stays known
             if !self.block_returns(&arm.block) {
+                known_after.retain(|path, variant| self.known.get(path) == Some(variant));
                 moved_after.extend(self.moved.iter().filter(|path| prev_scope.contains_key(path_root(path))).cloned());
             }
             self.scope = prev_scope;
@@ -4483,7 +4487,10 @@ impl Sema {
         // Names an `is` in the condition binds exist in the then branch only
         let is_mark = self.is_bindings.len();
         self.keep_is_bindings = true;
+        let mut known_before = self.known.clone();
         self.check_condition(condition, "if condition");
+        // What the condition made unknown is unknown in both branches, what its `is` made known only in the then branch
+        known_before.retain(|path, variant| self.known.get(path) == Some(variant));
         let as_value = result.is_some();
         let (expected, span) = result.unwrap_or((None, condition.span.clone()));
         let mut result_ty = expected;
@@ -4501,7 +4508,11 @@ impl Sema {
         if self.block_returns(then_block) {
             moved_after = moved_before;
         }
-        match else_block {
+        // The same for what's known about a variant, like `expr.kind`: what a
+        // branch leaving the function made unknown is still known after the `if`
+        let then_known = (!self.block_returns(then_block)).then(|| self.known.clone());
+        self.known = known_before.clone();
+        let else_known = match else_block {
             Some(else_block) => {
                 self.check_branch(else_block, as_value.then_some(&mut result_ty), &span);
                 if !as_value {
@@ -4510,11 +4521,23 @@ impl Sema {
                 if !self.block_returns(else_block) {
                     moved_after.extend(self.moved.drain());
                 }
+                (!self.block_returns(else_block)).then(|| self.known.clone())
             }
             None if as_value => SemanticError::IfWithoutElse { span: span.clone() }.throw(&self.source),
-            None => moved_after.extend(self.moved.drain()),
-        }
+            None => {
+                moved_after.extend(self.moved.drain());
+                Some(known_before.clone())
+            }
+        };
         self.moved = moved_after;
+        self.known = match (then_known, else_known) {
+            (Some(mut then_known), Some(else_known)) => {
+                then_known.retain(|path, variant| else_known.get(path) == Some(variant));
+                then_known
+            }
+            (Some(known), None) | (None, Some(known)) => known,
+            (None, None) => known_before,
+        };
 
         if !as_value {
             return Type::Void;
@@ -6382,10 +6405,13 @@ impl Sema {
     /// access, found by checking a copy of it, so checking the real one later
     /// doesn't count its moves twice.
     fn probe_type(&mut self, receiver: &Expr) -> Type {
+        // Only a trial: what it moves or makes unknown stays as it was
         let moved = self.moved.clone();
+        let known = self.known.clone();
         let mut probe = receiver.clone();
         let ty = self.check_receiver(&mut probe);
         self.moved = moved;
+        self.known = known;
         ty
     }
 

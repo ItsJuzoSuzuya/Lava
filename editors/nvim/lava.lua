@@ -44,3 +44,68 @@ local function plain_inlay_hints()
 end
 plain_inlay_hints()
 vim.api.nvim_create_autocmd("ColorScheme", { callback = plain_inlay_hints })
+
+-- **bold** and *italic* in `///` doc comments keep the comment's color
+local function doc_comment_styles()
+  local comment = vim.api.nvim_get_hl(0, { name = "Comment", link = false })
+  vim.api.nvim_set_hl(0, "lavaDocBold", vim.tbl_extend("force", comment, { bold = true }))
+  vim.api.nvim_set_hl(0, "lavaDocItalic", vim.tbl_extend("force", comment, { italic = true }))
+end
+doc_comment_styles()
+vim.api.nvim_create_autocmd("ColorScheme", { callback = doc_comment_styles })
+
+-- Hovers show Markdown with tree-sitter, which has no Lava parser, so their
+-- ```lava blocks would stay plain. This colors them with syntax/lava.vim:
+-- each block goes into a hidden Lava buffer, and the groups found there are
+-- put on the hover's text. Completion docs need none of it, nvim-cmp shows
+-- them with syntax files already
+local blocks = vim.api.nvim_create_namespace("lava_blocks")
+
+local function color_block(buf, first, lines)
+  local scratch = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, lines)
+  vim.bo[scratch].syntax = "lava"
+  vim.api.nvim_buf_call(scratch, function()
+    for row, line in ipairs(lines) do
+      -- Runs of one group become one highlight
+      local start, group = 0, ""
+      for col = 1, #line + 1 do
+        local here = col <= #line and vim.fn.synIDattr(vim.fn.synID(row, col, 1), "name") or ""
+        if here ~= group then
+          if group ~= "" then
+            vim.api.nvim_buf_set_extmark(buf, blocks, first + row - 1, start, {
+              end_col = col - 1, hl_group = group, priority = vim.hl.priorities.treesitter + 1,
+            })
+          end
+          start, group = col - 1, here
+        end
+      end
+    end
+  end)
+  vim.api.nvim_buf_delete(scratch, { force = true })
+end
+
+local function color_lava_blocks(buf)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local i = 1
+  while i <= #lines do
+    if lines[i]:match("^%s*```lava%s*$") then
+      local last = i + 1
+      while last <= #lines and not lines[last]:match("^%s*```%s*$") do
+        last = last + 1
+      end
+      color_block(buf, i, vim.list_slice(lines, i + 1, last - 1))
+      i = last
+    end
+    i = i + 1
+  end
+end
+
+local open_floating_preview = vim.lsp.util.open_floating_preview
+vim.lsp.util.open_floating_preview = function(contents, syntax, opts)
+  local buf, win = open_floating_preview(contents, syntax, opts)
+  if syntax == "markdown" then
+    color_lava_blocks(buf)
+  end
+  return buf, win
+end

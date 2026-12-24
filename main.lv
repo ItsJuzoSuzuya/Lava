@@ -1,19 +1,2 @@
-pub class String {
-  pub bytes: Shared<Buffer<char>> = shared(init.bytes);
-  pub len: uint64 = init.length;
-
-  Constructor(bytes: Buffer<char>, length: uint64);
-}
-
-pub trait Print {
-  pub func to_string(&self) -> String;
-}
-
-impl Print for String {
-  pub func to_string(&self) -> String {
-    return self; 
-  }
-}
-
 let string: String = "Hello World!";
 print(string);

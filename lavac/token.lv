@@ -35,6 +35,7 @@ pub enum TokenKind {
   Pub, 
   Return,
   SelfRef,
+  Struct,
   Trait,
   True,
   While,
@@ -93,10 +94,10 @@ pub enum TokenKind {
 
   EOF
 
-  /// Turns a whole word into a [`Token`].
+  /// Turns a whole word into a [`TokenKind`].
   ///
-  /// Keywords map to their own [`Token`], everything else becomes a
-  /// [`Token::Identifier`].
+  /// Keywords map to their own [`TokenKind`], everything else becomes a
+  /// [`TokenKind::Identifier`].
   pub func from_string(token: &String) -> TokenKind {
     match token {
         "bool"          => TokenKind::BoolTy,
@@ -129,6 +130,7 @@ pub enum TokenKind {
         "let"           => TokenKind::Let,
         "return"        => TokenKind::Return,
         "self"          => TokenKind::SelfRef,
+        "struct"        => TokenKind::Struct,
         "trait"         => TokenKind::Trait,
         "true"          => TokenKind::True,
         "mut"           => TokenKind::Mut,
@@ -179,6 +181,7 @@ pub enum TokenKind {
       TokenKind::Pub            => "pub",
       TokenKind::Return         => "return",
       TokenKind::SelfRef        => "self",
+      TokenKind::Struct         => "struct",
       TokenKind::Trait          => "trait",
       TokenKind::True           => "true",
       TokenKind::While          => "while",

@@ -16,150 +16,188 @@ pub class Expression {
   pub span: Span;
   pub ty: type::Type;
 
-  pub func codegen_value(&self, mut ctx: &CodegenContext) -> Option<Value> {
+  pub func codegen_address(&self, mut ctx: &CodegenContext) -> Option<Value> {
     match self.kind {
-      ExprKind::Array(values) => {
-        mut llvm_values = Vector<Value>();
-        for val in values {
-          llvm_values.push(val.codegen(ctx) ?? ctx.bug("expected a value", val.span));
-        }
-        return ctx.builder.build_array(self.ty.to_llvm(ctx), llvm_values);
-      }
-      ExprKind::Boolean(val) => {
-        let int = val ? 1 : 0;
-        return ctx.context.bool_type().const_int(int as uint64, false);
-      },
-      ExprKind::CharLiteral(c) => {
-        return ctx.context.int_type(8).const_int(c as uint64, false);
-      }
-      ExprKind::IntLiteral(val) => match self.ty {
-        Type::Int(bits, _) => return ctx.context.int_type(bits).const_int(val as uint64, true)
-        _ => ctx.bug("an integer literal of type '" + self.ty.to_string() + "'", self.span)
-      },
-      ExprKind::NewBuffer(size) => match self.ty {
-        Type::Buffer(inner) => {
-          let count = size.codegen_value(ctx) ?? ctx.bug("the size of the Buffer has no value", size.span);
-          let memory = ctx.builder.build_array_malloc(inner.to_llvm(ctx), count);
-
-          let buffer = ctx.build_struct(self.ty.to_llvm(ctx));
-          ctx.builder.build_insertvalue(buffer, memory, 0);
-          ctx.builder.build_insertvalue(buffer, count, 1);
-          return buffer;
-        }
-        _ => ctx.bug("a new Buffer of type '" + self.ty.to_string() + "'", self.span)
-      }
-      ExprKind::NewShared(expr) => {
-        let value = expr.get().codegen(ctx) ?? ctx.bug("the value for 'shared' has no value", self.span);
-        return ctx.new_shared(value);
-      }
-      ExprKind::StringLiteral(string) => {
-        let buffer_ty = type::Type::Buffer(shared(type::Type::Char)).to_llvm(ctx);
-        let buffer = ctx.build_struct(buffer_ty);
-        let count = ctx.context.int_type(64).const_int(string.len() as uint64, false);
-        let cls = ctx.call_fn("String", &[buffer, count], self.span);
-        return cls;
-      }
-
-      ExprKind::BinaryExpr(lhs, op, rhs) => {
-        let l = lhs.codegen(ctx) ?? ctx.bug("the left operand has no value", lhs.span);
-        let r = rhs.codegen(ctx) ?? ctx.bug("the right operand has no value", rhs.span);
-        let signed = lhs.ty is Type::Int(_, true);
-        return match op {
-          BinaryOp::Add   => ctx.builder.build_add(l, r, "add"),
-          BinaryOp::Sub   => ctx.builder.build_sub(l, r, "sub"),
-          BinaryOp::Mul   => ctx.builder.build_mul(l, r, "mul"),
-          BinaryOp::Div   => signed ? ctx.builder.build_div(l, r, "div") : ctx.builder.build_udiv(l, r, "div"),
-          BinaryOp::Rem   => signed ? ctx.builder.build_mod(l, r, "mod") : ctx.builder.build_umod(l, r, "mod"),
-          BinaryOp::Lt    => ctx.builder.build_icmp((signed ? CompareOp::SLT : CompareOp::ULT).to_int(), l, r, "lt"),
-          BinaryOp::LtEq  => ctx.builder.build_icmp((signed ? CompareOp::SLE : CompareOp::ULE).to_int(), l, r, "ltEq"),
-          BinaryOp::Gt    => ctx.builder.build_icmp((signed ? CompareOp::SGT : CompareOp::UGT).to_int(), l, r, "gt"),
-          BinaryOp::GtEq  => ctx.builder.build_icmp((signed ? CompareOp::SGE : CompareOp::UGE).to_int(), l, r, "gtEq"),
-          BinaryOp::Eq    => ctx.builder.build_icmp(CompareOp::EQ.to_int(), l, r, "eq"),
-          BinaryOp::NotEq => ctx.builder.build_icmp(CompareOp::NEQ.to_int(), l, r, "eq"),
-        };
-      }
-      ExprKind::UnaryExpr(op, expr) => {
-        if op is UnaryOp::Ref && expr.kind is ExprKind::Identifier(name) 
-          return ctx.variable_address(name);
-        let val = expr.codegen(ctx) ?? ctx.bug("the operand has no value", expr.span);
-        return match op {
-          UnaryOp::Bang => ctx.builder.build_not(val, "not")
-          UnaryOp::Negation => ctx.builder.build_neg(val, "neg"),
-          UnaryOp::Ref => None
-
-        };
-      }
-
-      ExprKind::If(condition, if_case, else_case) => {
-        let current_func = ctx.builder.get_insert_block().get_parent();
-        let then_bb = ctx.context.append_basic_block(current_func, "then");
-        let else_bb = ctx.context.append_basic_block(current_func, "else");
-        let merge_bb = ctx.context.append_basic_block(current_func, "if_end");
-
-        let condition = condition.codegen(ctx) ?? ctx.bug("the condition has no value", condition.span);
-        ctx.builder.build_conditional_branch(condition, then_bb, else_bb);
-
-        ctx.builder.position_at_end(then_bb);
-        let if_branch: Branch = if_case.codegen_branch(ctx, merge_bb);
-
-        mut else_branch = Branch(None, else_bb, false);
-        ctx.builder.position_at_end(else_bb);
-        if else_case is Some(block) {
-          else_branch = block.codegen_branch(ctx, merge_bb);
-        } else {
-          ctx.builder.build_br(merge_bb);
+      ExprKind::Identifier(name) => 
+        return ctx.variable_address(name) ?? ctx.bug("there's no variable '" + name + "'", self.span)
+      ExprKind::FieldAccess(field, target) => {
+        if target.ty is Type::Ref(inner) {
+          let address = target.codegen(ctx) ?? ctx.bug("the target has no value", target.span);
+          let index = ctx.field_index(field, inner.to_string()) ?? 
+              ctx.bug("the target does not have the field: '" + field + "'", target.span);
+          return ctx.builder.build_struct_gep(inner.to_llvm(ctx), address, index as uint32);
         }
 
-        ctx.builder.position_at_end(merge_bb);
-        if if_branch.terminated && else_branch.terminated
-          ctx.builder.build_unreachable();
-
-        if self.ty == type::Type::Void 
-          return None;
-        
-        let phi = ctx.builder.build_phi(self.ty.to_llvm(ctx));
-        if if_branch.value is Some(v)
-          ctx.add_incoming(phi, &[v], &[if_branch.end], 1);
-        if else_branch.value is Some(v)
-          ctx.add_incoming(phi, &[v], &[else_branch.end], 1);
-
-        return phi;
-      },
-
-      ExprKind::Identifier(name) => {
-        return ctx.load_variable(name) ?? ctx.bug("there's no variable '" + name + "'", self.span);
-      },
-      ExprKind::FunctionCall(method, receiver, args) => {
-        mut values = Vector<Value>();
-        if receiver is Some(rec) {
-          if rec.kind is ExprKind::Identifier(name) && rec.ty is not Type::Ref
-            values.push(ctx.variable_address(name) ?? ctx.bug("there's no variable '" + name + "'", rec.span));
-          else
-            values.push(rec.codegen_value(ctx) ?? ctx.bug("the receiver has no value", rec.span));
-        }
-
-        for arg in args {
-          values.push(arg.codegen_value(ctx) ?? ctx.bug("the argument has no value", arg.span));
-        }
-        return ctx.call_fn(method, &values, self.span);
+        let address = target.codegen_address(ctx) ?? ctx.bug("the target has no address", target.span);
+        let index = ctx.field_index(field, target.ty.to_string()) ?? 
+            ctx.bug("the target does not have the field: '" + field + "'", target.span);
+        return ctx.builder.build_struct_gep(target.ty.to_llvm(ctx), address, index as uint32);
       }
-      ExprKind::FieldAccess(field, struct_ref) => {
-        if struct_ref.kind is ExprKind::Identifier(name) && name == "init" 
-          return ctx.load_variable(field);
-
-        let value = struct_ref.codegen_value(ctx) ?? ctx.bug("the object of the field access has no value", struct_ref.span);
-        if struct_ref.ty is Type::Ref(inner) {
-          let index = ctx.field_index(field, inner.to_string()) ?? ctx.bug("'" + inner.to_string() + "' has no field '" + field + "'", self.span);
-          let address = ctx.builder.build_struct_gep(inner.to_llvm(ctx), value, index as uint32);
-          return ctx.builder.build_load(self.ty.to_llvm(ctx), address, "rfield");
-        }
-        let index = ctx.field_index(field, struct_ref.ty.to_string()) ?? ctx.bug("'" + struct_ref.ty.to_string() + "' has no field '" + field + "'", self.span);
-        return ctx.builder.extract_value(value, index as uint32);
+      _ => {
+        let value = self.codegen(ctx) ?? ctx.bug("the value has no value", self.span);
+        let address = ctx.builder.build_alloca(self.ty.to_llvm(ctx), "tmp");
+        ctx.builder.build_store(value, address);
+        return address;
       }
+    } 
+  }
 
-      ExprKind::Error => ctx.bug("an expression that failed to parse", self.span),
+  func codegen_array(&self, mut ctx: &CodegenContext, values: &Vector<Expression>) -> Option<Value> {
+    mut llvm_values = Vector<Value>();
+    for val in values {
+      llvm_values.push(val.codegen(ctx) ?? ctx.bug("expected a value", val.span));
     }
-    return None;
+    return ctx.builder.build_array(self.ty.to_llvm(ctx), llvm_values);
+  }
+
+  func codegen_bool(&self, ctx: &CodegenContext, val: bool) -> Option<Value> {
+    let int = val ? 1 : 0;
+    return ctx.context.bool_type().const_int(int as uint64, false);
+  }
+
+  func codegen_char(&self, ctx: &CodegenContext, c: char) -> Option<Value> {
+    return ctx.context.int_type(8).const_int(c as uint64, false);
+  }
+
+  func codegen_int(&self, ctx: &CodegenContext, val: int64) -> Option<Value> {
+    match self.ty {
+      Type::Int(bits, _) => return ctx.context.int_type(bits).const_int(val as uint64, true)
+      _ => ctx.bug("an integer literal of type '" + self.ty.to_string() + "'", self.span)
+    }
+  }
+
+  func codegen_new_buffer(&self, mut ctx: &CodegenContext, size: &Expression) -> Option<Value> {
+    match self.ty {
+      Type::Buffer(inner) => {
+        let count = size.codegen(ctx) ?? ctx.bug("the size of the Buffer has no value", size.span);
+        let memory = ctx.builder.build_array_malloc(inner.to_llvm(ctx), count);
+
+        let buffer = ctx.build_struct(self.ty.to_llvm(ctx));
+        ctx.builder.build_insertvalue(buffer, memory, 0);
+        ctx.builder.build_insertvalue(buffer, count, 1);
+        return buffer;
+      }
+      _ => ctx.bug("a new Buffer of type '" + self.ty.to_string() + "'", self.span)
+    }
+  }
+
+  func codegen_new_shared(&self, mut ctx: &CodegenContext, expr: &Expression) -> Option<Value> {
+    let value = expr.codegen(ctx) ?? ctx.bug("the value for 'shared' has no value", self.span);
+    return ctx.new_shared(value);
+  }
+
+  func codegen_ref(&self, mut ctx: &CodegenContext, expr: &Expression) -> Option<Value> {
+    return expr.codegen_address(ctx);
+  }
+
+  func codegen_string(&self, ctx: &CodegenContext, string: &String) -> Option<Value> {
+    let buffer_ty = type::Type::Buffer(shared(type::Type::Char)).to_llvm(ctx);
+    let chars = ctx.builder.build_const_str_ptr(string, "str");
+    let count = ctx.context.int_type(64).const_int(string.len() as uint64, false);
+    mut buffer = ctx.build_struct(buffer_ty);
+    buffer = ctx.builder.build_insertvalue(buffer, chars, 0);
+    buffer = ctx.builder.build_insertvalue(buffer, count, 1);
+    return ctx.call_fn("String", &[buffer, count], self.span);
+  }
+
+  func codegen_binary(&self, mut ctx: &CodegenContext, lhs: &Expression, op: BinaryOp, rhs: &Expression) -> Option<Value> {
+    let l = lhs.codegen(ctx) ?? ctx.bug("the left operand has no value", lhs.span);
+    let r = rhs.codegen(ctx) ?? ctx.bug("the right operand has no value", rhs.span);
+    let signed = lhs.ty is Type::Int(_, true);
+    return match op {
+      BinaryOp::Add   => ctx.builder.build_add(l, r, "add"),
+      BinaryOp::Sub   => ctx.builder.build_sub(l, r, "sub"),
+      BinaryOp::Mul   => ctx.builder.build_mul(l, r, "mul"),
+      BinaryOp::Div   => signed ? ctx.builder.build_div(l, r, "div") : ctx.builder.build_udiv(l, r, "div"),
+      BinaryOp::Rem   => signed ? ctx.builder.build_mod(l, r, "mod") : ctx.builder.build_umod(l, r, "mod"),
+      BinaryOp::Lt    => ctx.builder.build_icmp((signed ? CompareOp::SLT : CompareOp::ULT).to_int(), l, r, "lt"),
+      BinaryOp::LtEq  => ctx.builder.build_icmp((signed ? CompareOp::SLE : CompareOp::ULE).to_int(), l, r, "ltEq"),
+      BinaryOp::Gt    => ctx.builder.build_icmp((signed ? CompareOp::SGT : CompareOp::UGT).to_int(), l, r, "gt"),
+      BinaryOp::GtEq  => ctx.builder.build_icmp((signed ? CompareOp::SGE : CompareOp::UGE).to_int(), l, r, "gtEq"),
+      BinaryOp::Eq    => ctx.builder.build_icmp(CompareOp::EQ.to_int(), l, r, "eq"),
+      BinaryOp::NotEq => ctx.builder.build_icmp(CompareOp::NEQ.to_int(), l, r, "eq"),
+    };
+  }
+
+  func codegen_unary(&self, mut ctx: &CodegenContext, op: UnaryOp, expr: &Expression) -> Option<Value> {
+    if op is UnaryOp::Ref && expr.kind is ExprKind::Identifier(name)
+      return ctx.variable_address(name);
+    let val = expr.codegen(ctx) ?? ctx.bug("the operand has no value", expr.span);
+    return match op {
+      UnaryOp::Bang => ctx.builder.build_not(val, "not")
+      UnaryOp::Negation => ctx.builder.build_neg(val, "neg"),
+      UnaryOp::Ref => None
+    };
+  }
+
+  func codegen_if(&self, mut ctx: &CodegenContext, condition: &Expression, if_case: &Block, else_case: &Option<Unique<Block>>) -> Option<Value> {
+    let current_func = ctx.builder.get_insert_block().get_parent();
+    let then_bb = ctx.context.append_basic_block(current_func, "then");
+    let else_bb = ctx.context.append_basic_block(current_func, "else");
+    let merge_bb = ctx.context.append_basic_block(current_func, "if_end");
+
+    let condition = condition.codegen(ctx) ?? ctx.bug("the condition has no value", condition.span);
+    ctx.builder.build_conditional_branch(condition, then_bb, else_bb);
+
+    ctx.builder.position_at_end(then_bb);
+    let if_branch: Branch = if_case.codegen_branch(ctx, merge_bb);
+
+    mut else_branch = Branch(None, else_bb, false);
+    ctx.builder.position_at_end(else_bb);
+    if else_case is Some(block) {
+      else_branch = block.codegen_branch(ctx, merge_bb);
+    } else {
+      ctx.builder.build_br(merge_bb);
+    }
+
+    ctx.builder.position_at_end(merge_bb);
+    if if_branch.terminated && else_branch.terminated
+      ctx.builder.build_unreachable();
+
+    if self.ty == type::Type::Void
+      return None;
+
+    let phi = ctx.builder.build_phi(self.ty.to_llvm(ctx));
+    if if_branch.value is Some(v)
+      ctx.add_incoming(phi, &[v], &[if_branch.end], 1);
+    if else_branch.value is Some(v)
+      ctx.add_incoming(phi, &[v], &[else_branch.end], 1);
+
+    return phi;
+  }
+
+  func codegen_identifier(&self, ctx: &CodegenContext, name: &String) -> Option<Value> {
+    return ctx.load_variable(name) ?? ctx.bug("there's no variable '" + name + "'", self.span);
+  }
+
+  func codegen_call(&self, mut ctx: &CodegenContext, method: &String, receiver: &Option<Unique<Expression>>, args: &Vector<Expression>) -> Option<Value> {
+    mut values = Vector<Value>();
+    if receiver is Some(rec) 
+      values.push(rec.codegen(ctx) ?? ctx.bug("the receiver has no value", rec.span));
+
+    for arg in args {
+      values.push(arg.codegen(ctx) ?? ctx.bug("the argument has no value", arg.span));
+    }
+    return ctx.call_fn(method, &values, self.span);
+  }
+
+  func codegen_field_access(&self, mut ctx: &CodegenContext, field: &String, struct_ref: &Expression) -> Option<Value> {
+    if struct_ref.kind is ExprKind::Identifier(name) && name == "init"
+      return ctx.load_variable(field);
+
+    let value = struct_ref.codegen(ctx) ?? ctx.bug("the object of the field access has no value", struct_ref.span);
+    if struct_ref.ty is Type::Ref(inner) {
+      let index = ctx.field_index(field, inner.to_string()) ?? ctx.bug("'" + inner.to_string() + "' has no field '" + field + "'", self.span);
+      let address = ctx.builder.build_struct_gep(inner.to_llvm(ctx), value, index as uint32);
+      return ctx.builder.build_load(self.ty.to_llvm(ctx), address, "rfield");
+    }
+    let index = ctx.field_index(field, struct_ref.ty.to_string()) ?? ctx.bug("'" + struct_ref.ty.to_string() + "' has no field '" + field + "'", self.span);
+    return ctx.builder.extract_value(value, index as uint32);
+  }
+
+  func codegen_copy(&self, mut ctx: &CodegenContext, expr: &Expression) -> Option<Value> {
+    let address = expr.codegen(ctx) ?? ctx.bug("the copied value has no value", expr.span);
+    return ctx.builder.build_load(expr.ty.to_llvm(ctx), address, "copy");
   }
 
   pub func print_args(&self, ctx: &CodegenContext, value: Value, ty: &type::Type, mut args: &Vector<Value>) {
@@ -181,6 +219,21 @@ pub class Expression {
         ? ctx.builder.build_int_extend(value, ctx.context.int_type(32), signed, "widened")
         : value
       ),
+      Type::Class(name) => {
+        if name != "String"
+          panic("internal error: can't print '" + name + "', sema should have caught it");
+
+        let buffer_ty = type::Type::Buffer(shared(type::Type::Char)).to_llvm(ctx);
+        let block_ty = ctx.context.struct_type(&[ctx.context.int_type(64), buffer_ty]);
+        let block = ctx.builder.extract_value(value, 0);
+        let buffer = ctx.builder.build_struct_gep(block_ty, block, 1);
+        let chars_at = ctx.builder.build_struct_gep(buffer_ty, buffer, 0);
+        let chars = ctx.builder.build_load(ctx.context.ptr_type(AddressSpace::default()), chars_at, "chars");
+        let len = ctx.builder.extract_value(value, 1);
+        // `%.*s` wants the length as an `int`
+        args.push(LLVMBuildTrunc(ctx.builder, len, ctx.context.int_type(32), "len"));
+        args.push(chars);
+      }
       _ => panic("internal error: can't print '" + ty.to_string() + "', sema should have caught it")
     }
   }
@@ -221,8 +274,31 @@ pub class Expression {
 }
 
 impl Codegen for Expression {
+  /// The value of the expression, each kind has its own `codegen_` function
   pub func codegen(&self, mut ctx: &CodegenContext) -> Option<Value> {
-    return self.codegen_value(ctx);
+    return match self.kind {
+      ExprKind::Array(values) => self.codegen_array(ctx, values)
+      ExprKind::Boolean(val) => self.codegen_bool(ctx, val)
+      ExprKind::CharLiteral(c) => self.codegen_char(ctx, c)
+      ExprKind::IntLiteral(val) => self.codegen_int(ctx, val)
+      ExprKind::NewBuffer(size) => self.codegen_new_buffer(ctx, size)
+      ExprKind::NewShared(expr) => self.codegen_new_shared(ctx, expr)
+      ExprKind::Ref(expr) => self.codegen_ref(ctx, expr)
+      ExprKind::StringLiteral(string) => self.codegen_string(ctx, string)
+
+      ExprKind::BinaryExpr(lhs, op, rhs) => self.codegen_binary(ctx, lhs, op, rhs)
+      ExprKind::UnaryExpr(op, expr) => self.codegen_unary(ctx, op, expr)
+
+      ExprKind::If(condition, if_case, else_case) => self.codegen_if(ctx, condition, if_case, else_case)
+
+      ExprKind::Identifier(name) => self.codegen_identifier(ctx, name)
+      ExprKind::FunctionCall(method, receiver, args) => self.codegen_call(ctx, method, receiver, args)
+      ExprKind::FieldAccess(field, struct_ref) => self.codegen_field_access(ctx, field, struct_ref)
+
+      ExprKind::Copy(expr) => self.codegen_copy(ctx, expr)
+
+      ExprKind::Error => ctx.bug("an expression that failed to parse", self.span),
+    };
   }
 }
 
@@ -233,8 +309,8 @@ pub enum ExprKind {
   IntLiteral => int64,
   NewBuffer => Unique<Expression>,
   NewShared => Unique<Expression>,
+  Ref => Unique<Expression>,
   StringLiteral => String,
-
 
   BinaryExpr => {
       lhs: Unique<Expression>,
@@ -263,6 +339,8 @@ pub enum ExprKind {
     struct_ref: Unique<Expression>
   }
 
+  Copy => Unique<Expression>,
+
   Error,
 }
 
@@ -284,6 +362,7 @@ impl Print for ExprKind {
       ExprKind::IntLiteral(val) => val.to_string()
       ExprKind::NewBuffer(size) => "Buffer(" + size.kind.to_string() + ")"
       ExprKind::NewShared(inner) => "shared(" + inner.kind.to_string() + ")"
+      ExprKind::Ref(inner) => "&" + inner.kind.to_string()
       ExprKind::StringLiteral(string) => "\"" + string + '"'
 
       ExprKind::BinaryExpr(lhs, op, rhs) => lhs.kind.to_string() + " " + op.to_string() + " " + rhs.kind.to_string()
@@ -296,6 +375,8 @@ impl Print for ExprKind {
         ? rec.kind.to_string() + "." + function 
         : function
       ExprKind::FieldAccess(field, struct_ref) => struct_ref.kind.to_string() + "." + field
+
+      ExprKind::Copy(expr) => "copy " + expr.kind.to_string()
 
       ExprKind::Error => "ERROR"
     }

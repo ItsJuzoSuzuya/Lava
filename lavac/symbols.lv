@@ -1,0 +1,35 @@
+import type;
+import std::vector::{Vector};
+import declaration;
+import std::hashmap::{HashMap};
+pub struct SemaVariable {
+  pub ty: Type;
+  pub is_mut: bool;
+}
+
+pub class SemaFunction {
+  pub ret: Type;
+  pub args: Vector<Type>;
+  pub vis: Visibility;
+}
+
+pub class SemaClass {
+  pub fields: Vector<Field>;
+  pub copies: bool;
+}
+
+pub class SemaTrait {
+  pub methods: &Vector<Declaration>;
+}
+
+pub class Scope {
+  pub variables: HashMap<String, SemaVariable> = HashMap();
+}
+
+pub class FunctionCtx {
+  pub scopes: Vector<Scope> = [Scope()];
+  pub return_type: Type = ty;
+
+  Constructor(ty: Type);
+}
+

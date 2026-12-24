@@ -26,12 +26,7 @@ pub class Declaration {
 impl Codegen for Declaration {
   pub func codegen(&self, mut ctx: &CodegenContext) -> Option<Value> {
     match self.ty {
-      DeclarationType::Function(params, _, return_ty, _) => {
-        let ps = params.map((p) => p.type.type.to_llvm(ctx));
-        let fn_ty = return_ty is Some(ty) ? ty.type.to_llvm(ctx).as_fn_type(ps, false) : type::Type::Void.to_llvm(ctx).as_fn_type(ps, false);
-        return ctx.module.add_function(self.full_name(), fn_ty, Linkage::External);
-      },
-      DeclarationType::Class(fields, methods) => {
+      DeclarationType::Class(fields, methods, _) => {
         let fs = fields.map((f) => f.type.type.to_llvm(ctx));
         ctx.context.create_struct(self.name, fs);
         methods.for_each((m) => m.codegen(ctx));
@@ -42,13 +37,18 @@ impl Codegen for Declaration {
         let fn_ty = type::Type::Class(cls).to_llvm(ctx).as_fn_type(ps, false);
         return ctx.module.add_function(self.name, fn_ty, Linkage::External);
       }
-      DeclarationType::Trait => return None
+      DeclarationType::Function(params, _, return_ty, _) => {
+        let ps = params.map((p) => p.type.type.to_llvm(ctx));
+        let fn_ty = return_ty is Some(ty) ? ty.type.to_llvm(ctx).as_fn_type(ps, false) : type::Type::Void.to_llvm(ctx).as_fn_type(ps, false);
+        return ctx.module.add_function(self.full_name(), fn_ty, Linkage::External);
+      },
       DeclarationType::Impl(_, _, methods) => {
         for m in methods {
           m.codegen(ctx);
         }
         return None;
       }
+      DeclarationType::Trait => return None
     }
   }
 }
@@ -56,7 +56,8 @@ impl Codegen for Declaration {
 pub enum DeclarationType {
   Class => {
     fields: Vector<Field>,
-    methods: Vector<Declaration>
+    methods: Vector<Declaration>,
+    copies: bool
   }
   Construct => {
     cls: String,
@@ -71,13 +72,13 @@ pub enum DeclarationType {
     return_ty: Option<TypeName>,
     parent: Option<String>,
   }
-  Trait => {
-    methods: Vector<Declaration>
-  }
   Impl => {
     trait_name: Token,
     target: TypeName,
     methods: Vector<Declaration> 
+  }
+  Trait => {
+    methods: Vector<Declaration>
   }
 }
 

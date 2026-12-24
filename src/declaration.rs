@@ -1,6 +1,6 @@
 use std::{fmt::{Display, Formatter, Result}, ops::Not};
 
-use inkwell::{AddressSpace, module::Linkage, types::{BasicMetadataTypeEnum, BasicType}, values::BasicValueEnum};
+use inkwell::{AddressSpace, module::Linkage, types::{BasicMetadataTypeEnum, BasicType}, values::{BasicValueEnum, FunctionValue}};
 use serde::Serialize;
 use crate::{codegen_ctx::{CodegenContext, function_symbol},field::Field, param::Param, span::Span, statement::Stmt, traits::codegen::{Codegen, Declare}, r#type::Type};
 
@@ -368,6 +368,10 @@ impl Codegen for Declaration {
                     .expect("function mangled name missing — sema must run first");
                 let function = ctx.module.get_function(&function_symbol(mangled))
                     .expect("function signature missing — declare pass must run first");
+                // Only `std::mem`'s is named like that, a program's own `mem.lv` keeps its names
+                if name == "mem::replace" {
+                    return codegen_replace(ctx, function);
+                }
 
                 let prev_block = ctx.builder.get_insert_block()?;
                 // Params and locals of this function must not leak into the outer scope
@@ -479,4 +483,23 @@ impl Codegen for Declaration {
         }
 
     }
+}
+
+/// The body of an instance of `std::mem::replace<T>(place: &T, value: T) -> T`,
+/// which Lava can't write: it moves the old value out of `place` and `value`
+/// into it. Nothing is freed, the caller owns the old value now and `place`
+/// the new one.
+fn codegen_replace<'ctx>(ctx: &mut CodegenContext<'ctx>, function: FunctionValue<'ctx>) -> Option<Box<BasicValueEnum<'ctx>>> {
+    let prev_block = ctx.builder.get_insert_block()?;
+    let entry = ctx.context.append_basic_block(function, "entry");
+    ctx.builder.position_at_end(entry);
+
+    let place = function.get_nth_param(0)?.into_pointer_value();
+    let value = function.get_nth_param(1)?;
+    let old = ctx.builder.build_load(value.get_type(), place, "old").unwrap();
+    ctx.builder.build_store(place, value).unwrap();
+    ctx.builder.build_return(Some(&old)).unwrap();
+
+    ctx.builder.position_at_end(prev_block);
+    None
 }

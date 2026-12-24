@@ -486,7 +486,8 @@ impl Server {
     fn hover(&self, params: &Value) -> Value {
         let Some((_, analysis, file, line, col)) = self.at(params) else { return Value::Null };
         let index = &analysis.index;
-        let Some(def) = index.def_at_position(file, line, col) else { return Value::Null };
+        // Also on a doc link like [`Lexer::next`] in a `///` comment
+        let Some(def) = index.def_at_position(file, line, col).or_else(|| index.doc_link_at(file, line, col)) else { return Value::Null };
         let mut text = index.describe(def);
         // On a use of a struct variable: what this use does
         match index.copies_at(file, line, col) {
@@ -500,7 +501,8 @@ impl Server {
     fn definition(&self, params: &Value) -> Value {
         let Some((_, analysis, file, line, col)) = self.at(params) else { return Value::Null };
         let index = &analysis.index;
-        let Some(def) = index.def_at_position(file, line, col) else { return Value::Null };
+        // Also from a doc link like [`Lexer::next`] in a `///` comment
+        let Some(def) = index.def_at_position(file, line, col).or_else(|| index.doc_link_at(file, line, col)) else { return Value::Null };
         let def = &index.defs[def];
         let Some(def_file) = def.file else { return Value::Null };
         let path = &index.files[def_file].path;

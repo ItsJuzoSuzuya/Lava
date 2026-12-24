@@ -38,6 +38,14 @@ pub enum Type {
     }
   }
 
+  pub func deref(&self) -> &Type {
+    match self {
+      Type::Ref(inner) => &inner
+      other => &other
+    }
+  }
+
+
   pub func formatter(&self) -> Option<String> {
     match self {
       Type::Array(elem, length) => {
@@ -52,6 +60,10 @@ pub enum Type {
       Type::Int(64, true) => "%ld"
       Type::Int(64, false) => "%lu"
       Type::Int(_, signed) => signed ? "%d" : "%u"
+      Type::Class(name) => {
+        if name == "String" return "%.*s";
+        return None;
+      }
       _ => return None
     }
   }

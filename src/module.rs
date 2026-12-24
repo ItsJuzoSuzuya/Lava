@@ -281,6 +281,7 @@ pub const STD: &[(&str, &str)] = &[
     ("fs", include_str!("std/fs.lv")),
     ("io", include_str!("std/io.lv")),
     ("math", include_str!("std/math.lv")),
+    ("mem", include_str!("std/mem.lv")),
     ("process", include_str!("std/process.lv")),
 ];
 

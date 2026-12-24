@@ -578,3 +578,30 @@ print(rest ?? "nothing");
  apples
 7
  pears
+
+=== replace moves a value out of a reference and puts another one in
+import std::mem::{replace};
+enum Kind {
+  Name => String,
+  Wrapped => Unique<Expr>,
+  Empty,
+}
+class Expr {
+  pub kind: Kind;
+  pub label: String;
+}
+func wrap(mut expr: &Expr) {
+  let inner = replace(expr, Expr(Kind::Empty, "new"));
+  expr.kind = Kind::Wrapped(unique(inner));
+}
+mut e = Expr(Kind::Name("x"), "old");
+wrap(&e);
+if e.kind is Kind::Wrapped(inner) && inner.kind is Kind::Name(name)
+  print(name + " " + inner.label + " " + e.label);
+mut n = 5;
+print(replace(&n, 7));
+print(n);
+--- output
+x old new
+5
+7

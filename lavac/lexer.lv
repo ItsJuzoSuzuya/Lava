@@ -129,7 +129,8 @@ pub class Lexer {
       ('=', '=') => Some(TokenKind::EqEq),
       ('!', '=') => Some(TokenKind::NotEq),
       ('=', '>') => Some(TokenKind::ThickArrow),
-      // ... the rest of your two-char symbols
+      ('>', '=') => Some(TokenKind::GtEq),
+      ('<', '=') => Some(TokenKind::LtEq),
       _ => None,
     };
     if double is Some(kind) return Some(kind, 2 as uint32);

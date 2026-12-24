@@ -1,3 +1,4 @@
+import std::path::{Path};
 pub struct Span {
   pub line: uint32 = line;
   pub col: uint32 = col;
@@ -16,3 +17,7 @@ pub struct Span {
   }
 }
 
+pub struct Location {
+  pub file: Path;
+  pub span: Span;
+}

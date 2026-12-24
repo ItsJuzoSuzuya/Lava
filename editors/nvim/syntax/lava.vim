@@ -33,6 +33,24 @@ syn match   lavaChar        +'\(\\[nrt0\\"']\|[^'\\]\)'+
 syn match   lavaComment     "//.*$" contains=lavaTodo,@Spell
 syn keyword lavaTodo        contained TODO FIXME XXX NOTE
 
+" `///` doc comments are Markdown, like in hovers: `code` and ```lava blocks in
+" them are colored as Lava, **bold** and *italic* are shown so
+syn cluster lavaCode        contains=lavaKeyword,lavaStorage,lavaConditional,lavaRepeat,lavaWordOp,lavaStatement,lavaSelf,lavaBoolean,lavaType,lavaBuiltin,lavaPrelude,lavaTypeName,lavaFunction,lavaNumber,lavaOperator,lavaDefault,lavaString,lavaChar
+syn match   lavaDocComment  "///.*$" contains=lavaDocHeading,lavaDocLink,lavaDocCode,lavaDocBold,lavaDocItalic,lavaTodo,@Spell
+" A section like `/// # Errors` or `/// # Panics`
+syn match   lavaDocHeading  contained "\(///\s*\)\@<=#\+\s.*$"
+" A link to an item, like [`Lexer`] or [`Lexer::next`], `gd` on it jumps there
+syn match   lavaDocLink     contained "\[`[^`]\+`\]"
+syn region  lavaDocCode     contained oneline matchgroup=lavaDocTick start=+`+ end=+`+ contains=@lavaCode
+syn match   lavaDocBold     contained "\*\*[^*]\+\*\*"
+syn match   lavaDocItalic   contained "\*[^* ][^*]*\*"
+" A code block: its lines are Lava after the `///`. It also ends at a line that
+" isn't a doc comment, so a block without its closing ``` doesn't run on
+syn region  lavaDocBlock    matchgroup=lavaDocComment start="^\s*///\s*```lava\s*$" end="^\s*///\s*```\s*$" end="^\(\s*///\)\@!" contains=lavaDocPrefix,@lavaCode
+syn match   lavaDocPrefix   contained "^\s*///"
+" Starting somewhere in a file, look far enough back to know whether it's in a code block
+syn sync minlines=50
+
 hi def link lavaKeyword     Keyword
 hi def link lavaStorage     StorageClass
 hi def link lavaConditional Conditional
@@ -54,5 +72,15 @@ hi def link lavaChar        Character
 hi def link lavaPrelude     Type
 hi def link lavaComment     Comment
 hi def link lavaTodo        Todo
+hi def link lavaDocComment  Comment
+hi def link lavaDocPrefix   Comment
+hi def link lavaDocTick     Comment
+" The color scheme's color of links in Markdown
+hi def link lavaDocLink     @markup.link.label
+" The color scheme's color of headings in Markdown
+hi def link lavaDocHeading  @markup.heading
+" Bold and italic in the comment's color, see editors/nvim/lava.lua, else just bold and italic
+hi def      lavaDocBold     term=bold cterm=bold gui=bold
+hi def      lavaDocItalic   term=italic cterm=italic gui=italic
 
 let b:current_syntax = "lava"
