@@ -187,6 +187,8 @@ pub enum SemanticError {
     expr: String,
     span: Span
   },
+  /// `foo() = 1;`, only a variable or a field of one can be assigned to
+  NotAssignable => Span,
   NotImplementedYet => {
     feature: String,
     span: Span
@@ -260,6 +262,7 @@ pub enum SemanticError {
       SemanticError::InvalidUnary(op, ty, _) => "'" + op.to_string() + "' can't be used on '" + ty.to_string() + "'"
       SemanticError::MissingReturn(function, ty, _) => "'" + function + "' doesn't return '" + ty.to_string() + "'"
       SemanticError::MixedSignedness(expr, _) => "can't combine signed and unsigned values in '" + expr + "', convert one with 'as'"
+      SemanticError::NotAssignable(_) => "can't assign to this, only to a variable or a field of one"
       SemanticError::NotImplementedYet(feature, _) => feature + " not implemented yet"
       SemanticError::PrintVoid(_) => "can't print this value"
       SemanticError::PrivateFunctionCall(function, _) => "call to private function: '" + function + "'",
@@ -297,6 +300,7 @@ pub enum SemanticError {
       SemanticError::InvalidOperands(_, _, _, span) => span
       SemanticError::MissingReturn(_, _, span) => span
       SemanticError::MixedSignedness(_,span) => span
+      SemanticError::NotAssignable(span) => span
       SemanticError::NotImplementedYet(_, span) => span
       SemanticError::PrintVoid(span) => span
       SemanticError::PrivateFunctionCall(_, span) => span

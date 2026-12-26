@@ -726,3 +726,40 @@ let other = ages.get(&bob) ?? fail("no age for bob");
 --- output
 forty
 error: no age for bob
+
+=== a checked value in a Unique can be passed to a parameter with is
+enum Kind {
+  Access => Unique<Expr>,
+  Name => String,
+}
+class Expr {
+  pub kind: Kind;
+}
+func last(expr: &Expr is Access) -> String {
+  expr.kind bind Kind::Access(inner);
+  if inner.kind is Kind::Access
+    return last(inner);
+  if inner.kind is Kind::Name(name)
+    return name.clone();
+  return "?";
+}
+let e = Expr(Kind::Access(unique(Expr(Kind::Access(unique(Expr(Kind::Name("deep"))))))));
+if e.kind is Kind::Access
+  print(last(&e));
+--- output
+deep
+
+=== an unchecked value in a Unique can't be passed to a parameter with is
+enum Kind {
+  Access => Unique<Expr>,
+  Name => String,
+}
+class Expr {
+  pub kind: Kind;
+}
+func last(expr: &Expr is Access) -> String {
+  expr.kind bind Kind::Access(inner);
+  return last(inner);
+}
+--- error
+'last' needs 'inner.kind' to be 'Access' here

@@ -49,13 +49,13 @@ pub class ModuleGraph {
 
   Constructor(root_path: Path) {
     mut module_errors = Vector<ParseError>();
-    //let prelude_path = Path("lavac/prelude.lv");
-    //let prelude = match fs::read(prelude_path) {
-    //  Ok(txt) => txt
-    //  Err(err) => panic("couldn't read prelude: " + err)
-    //};
-    //self.modules.push(Module(Vector(), prelude_path, prelude));
-    //self.sources.set(prelude_path, prelude);
+    let prelude_path = Path("lavac/lib/prelude.lv");
+    let prelude = match fs::read(prelude_path) {
+      Ok(txt) => txt
+      Err(err) => panic("couldn't read prelude: " + err)
+    };
+    self.modules.push(Module(Vector(), prelude_path, prelude));
+    self.sources.set(prelude_path, prelude);
 
     let source = match fs::read(root_path) {
       Ok(txt) => txt

@@ -99,14 +99,15 @@ impl Codegen for Statement {
   pub func codegen(self, mut ctx: &CodegenContext) -> Option<Value> {
     match self.kind {
       StmtKind::Assignment(var, val) => {
+        let name = var.kind.to_string();
         let v = val.codegen(ctx) ?? ctx.bug("the assigned value has no value", val.span);
-        ctx.store_variable(var, v);
+        ctx.store_variable(name, v);
         return None;
       }
       StmtKind::Declaration(decl) => {
         match decl.ty {
           DeclarationType::Function => self.codegen_function(ctx, decl)
-          DeclarationType::Class(fields, methods, copies) => {
+          DeclarationType::Class(fields, methods, _) => {
             ctx.context.create_struct(decl.name, fields.map((f) => f.type.type.to_llvm(ctx)));
             ctx.class_fields.set(decl.name, fields.map((f) => f.name));
             if methods.find((m) => m.ty is DeclarationType::Construct) is None {
@@ -192,7 +193,7 @@ pub enum StmtKind {
 
   /// `x = value;`, a new value for an existing variable
   Assignment => {
-    name: String,
+    target: Expression,
     value: Expression
   }
 

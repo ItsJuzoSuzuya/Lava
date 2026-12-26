@@ -426,3 +426,32 @@ print(make().size);
 make();
 --- output
 3
+
+=== a class can't be moved out of a temporary vector
+import std::vector::{Vector};
+class C {
+  pub y: int32;
+}
+func cs() -> Vector<C> {
+  mut v = Vector<C>();
+  v.push(C(2));
+  return v;
+}
+let c = cs()[0];
+--- error
+can't move a 'C' out of a value that's gone after this line, copy it with `.clone()`
+
+=== a class out of a temporary vector can be cloned
+import std::vector::{Vector};
+class C {
+  pub y: int32;
+}
+func cs() -> Vector<C> {
+  mut v = Vector<C>();
+  v.push(C(2));
+  return v;
+}
+let c = cs()[0].clone();
+print(c.y);
+--- output
+2

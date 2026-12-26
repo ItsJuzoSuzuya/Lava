@@ -305,3 +305,14 @@ ababab
 [    ]
 []
 []
+
+=== a string taken out of a temporary vector is a copy
+func owner_of(name: String) -> bool {
+  let owner = name.split(':')[0];
+  return owner == "Point";
+}
+print(owner_of("Point::x"));
+print(owner_of("Line::y"));
+--- output
+true
+false

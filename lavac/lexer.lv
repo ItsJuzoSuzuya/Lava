@@ -124,6 +124,7 @@ pub class Lexer {
     let next = self.position + 1 < self.source.len() ? self.following() : ' ';
     let double = match (self.current(), next) {
       ('&', '&') => Some(TokenKind::AndAnd),
+      ('|', '|') => Some(TokenKind::OrOr),
       ('-', '>') => Some(TokenKind::Arrow),
       (':', ':') => Some(TokenKind::ColonColon),
       ('=', '=') => Some(TokenKind::EqEq),
@@ -131,6 +132,8 @@ pub class Lexer {
       ('=', '>') => Some(TokenKind::ThickArrow),
       ('>', '=') => Some(TokenKind::GtEq),
       ('<', '=') => Some(TokenKind::LtEq),
+      ('+', '=') => Some(TokenKind::PlusEq),
+      ('-', '=') => Some(TokenKind::MinusEq),
       _ => None,
     };
     if double is Some(kind) return Some(kind, 2 as uint32);

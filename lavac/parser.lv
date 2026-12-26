@@ -77,11 +77,18 @@ pub class Parser {
     if self.peek().kind == TokenKind::RBrace
       return Statement(StmtKind::Value(expr), span);
 
-    if self.peek().kind == TokenKind::Assign && expr.kind is ExprKind::Identifier(name) {
-      self.consume(); // consume '='
-      let value = self.parse_expr();
+    if (self.peek().kind == TokenKind::Assign || self.peek().kind == TokenKind::PlusEq || self.peek().kind == TokenKind::MinusEq) 
+    && (expr.kind is ExprKind::Identifier || expr.kind is ExprKind::FieldAccess) {
+      let op = self.next_token(); // '=' or '+=' or '-='
+      mut value = self.parse_expr();
+      // `x += 1` is `x = x + 1`
+      if op.kind != TokenKind::Assign {
+        let binary = op.kind == TokenKind::PlusEq ? BinaryOp::Add : BinaryOp::Sub;
+        let value_span = expr.span.to(value.span);
+        value = Expression(ExprKind::BinaryExpr(unique(expr.clone()), binary, unique(value)), value_span, Type::Void);
+      }
       self.expect(TokenKind::Semicolon);
-      return Statement(StmtKind::Assignment(name, value), span);
+      return Statement(StmtKind::Assignment(expr, value), span);
     }
 
     if expr.kind is ExprKind::If {
@@ -279,22 +286,34 @@ pub class Parser {
     return self.parse_level();
   }
 
-  pub func parse_level(mut &self, level: Precidence = Precidence::Equality) -> Expression {
+  pub func parse_level(mut &self, level: Precidence = Precidence::Or) -> Expression {
     if level == Precidence::Primary 
       return self.parse_postfix();
 
     if level == Precidence::Unary {
       if !level.has(self.peek().kind) 
-        return self.parse_level(Precidence::Primary);
+        return self.parse_level(level.next());
 
       let op = UnaryOp::from_token(self.next_token().kind);
-      let expr = self.parse_level(Precidence::Unary);
+      let expr = self.parse_level(level);
       let ty = expr.ty;
       let span = expr.span;
       return Expression(ExprKind::UnaryExpr(op, unique(expr)), span, ty);
     }
 
     mut lhs = self.parse_level(level.next());
+    if level == Precidence::Conversion {
+      while level.has(self.peek().kind) {
+        self.consume(); // 'as'
+        let rhs = self.parse_level(Precidence::Primary);
+        let ty = rhs.ty;
+        let span = lhs.span.to(rhs.span);
+        let ty_name = TypeName(rhs.ty, rhs.span);
+        lhs = Expression(ExprKind::Convert(unique(lhs), ty_name), span, ty);
+      }
+      return lhs;
+    }
+
     while level.has(self.peek().kind) {
       let op = self.next_token();
       let rhs = self.parse_level(level.next());
@@ -320,7 +339,7 @@ pub class Parser {
           expr = Expression(ExprKind::FunctionCall(ident.kind.to_string(), unique(expr), args), span, Type::Void);
         }
         _ => {
-          expr = Expression(ExprKind::FieldAccess(ident.kind.to_string(), unique(expr)), span, Type::Void);
+          expr = Expression(ExprKind::FieldAccess(unique(ident), unique(expr)), span, Type::Void);
         }
       }
     }
@@ -394,13 +413,32 @@ pub class Parser {
 
   func parse_if(mut &self) -> Expression {
     let condition = self.parse_expr();
-    self.expect(TokenKind::LBrace);
-    let if_body = self.parse_block();
+    mut if_body = Block(Vector(), None);
+    let if_body = match self.peek().kind {
+      TokenKind::LBrace => {
+        self.consume();
+        self.parse_block()
+      }  
+      TokenKind::Return => {
+        let stmt = self.parse_stmt();
+        Block([stmt], None)
+      } 
+      _ => {
+        let expr = self.parse_expr();
+        Block([], expr)
+      }
+    };
+
     mut else_body: Option<Unique<Block>> = None;
     if self.peek().kind == TokenKind::Else {
       self.consume();
-      self.expect(TokenKind::LBrace);
-      else_body = unique(self.parse_block());
+      if self.peek().kind is TokenKind::LBrace {
+        self.consume();
+        else_body = unique(self.parse_block());
+      } else {
+        let expr = self.parse_expr();
+        else_body = unique(Block(Vector(), expr));
+      }
     }
     let span = condition.span;
     let kind = ExprKind::If(unique(condition), unique(if_body), else_body);

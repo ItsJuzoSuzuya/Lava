@@ -1016,6 +1016,35 @@ impl Sema {
         expr.ty = ty.clone();
     }
 
+    /// Makes `value`, a reference into a temporary like the `&String` of
+    /// `name.split(':')[0]`, a copy of what it refers to if that's copied,
+    /// like a `struct`. Else the variable would refer to the temporary after
+    /// it's freed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it refers to something that moves, like a class, which can't
+    /// be taken out of the temporary.
+    fn copy_out_of_temporary(&self, value: &mut Expr) {
+        let Type::Ref(inner) = &value.ty else { return };
+        if self.moves(inner) {
+            diagnostic::throw(
+                format!("can't move a '{}' out of a value that's gone after this line, copy it with `.clone()`", inner),
+                Some(value.span.clone()), &self.source);
+        }
+        let ty = (**inner).clone();
+        let span = value.span.clone();
+        let reference = std::mem::replace(value, Expr::new(ExprKind::Boolean(false), span.clone()));
+        *value = Expr::new(ExprKind::FunctionCall {
+            name: "clone".to_string(),
+            type_args: vec![],
+            params: vec![],
+            receiver: Some(Box::new(reference)),
+            mangled: Some(COPY.to_string()),
+        }, span);
+        value.ty = ty;
+    }
+
     /// Turns `expr`, an `a ?? b`, into `match a { Some(value) => value, None => b }`,
     /// or the same with `Ok` and `Err` for a `Result`. `b` only runs if needed.
     ///
@@ -4154,9 +4183,10 @@ impl Sema {
                         }
                         ty
                     }
-                    // A number in a temporary, like `make()[0]`, is copied, the temporary is gone afterwards
+                    // A number or struct in a temporary, like `make()[0]`, is copied, the temporary is gone afterwards
                     None if borrows_temporary(value) => {
                         read_through(value);
+                        self.copy_out_of_temporary(value);
                         value.ty.clone()
                     }
                     None => value_ty,
@@ -7890,6 +7920,8 @@ fn place_name(expr: &Expr) -> String {
         ExprKind::FieldAccess { object, field } => format!("{}.{}", place_name(object), field),
         ExprKind::Index { object, .. } => format!("{}[..]", place_name(object)),
         ExprKind::Deref(inner) => place_name(inner),
+        // A `Unique` or `Shared` lent as a `&T`, written without the `.get()`
+        ExprKind::FunctionCall { mangled: Some(mangled), receiver: Some(receiver), .. } if mangled == GET => place_name(receiver),
         _ => "value".to_string(),
     }
 }
@@ -7901,6 +7933,9 @@ fn place_path(expr: &Expr) -> Option<String> {
         ExprKind::Identifier(name) => Some(name.clone()),
         ExprKind::FieldAccess { object, field } => Some(format!("{}.{}", place_path(object)?, field)),
         ExprKind::Deref(inner) | ExprKind::Ref(inner) => place_path(inner),
+        // The value in a `Unique` or `Shared` is the same place as the heap value itself,
+        // like its fields are `inner.kind` and not `inner.get().kind`
+        ExprKind::FunctionCall { mangled: Some(mangled), receiver: Some(receiver), .. } if mangled == GET => place_path(receiver),
         _ => None,
     }
 }

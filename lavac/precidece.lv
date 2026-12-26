@@ -2,19 +2,25 @@ import std::vector::{Vector};
 import token;
 import std::option::{Option};
 pub enum Precidence {
+  Or,
+  And,
   Equality,
   Comparision,
   Sum,
   Product,
+  Conversion,
   Unary,
   Primary
 
   pub func next(&self) -> Precidence {
     match self {
+      Precidence::Or => Precidence::And,
+      Precidence::And => Precidence::Equality,
       Precidence::Equality => Precidence::Comparision,
       Precidence::Comparision => Precidence::Sum,
       Precidence::Sum => Precidence::Product,
-      Precidence::Product => Precidence::Unary,
+      Precidence::Product => Precidence::Conversion,
+      Precidence::Conversion => Precidence::Unary,
       Precidence::Unary => Precidence::Primary
       Precidence::Primary => panic("There is no lower precidence than 'Primary'")
     }
@@ -26,10 +32,13 @@ pub enum Precidence {
 
   func operations(&self) -> Option<Vector<TokenKind>> {
     match self {
+      Precidence::Or => [TokenKind::OrOr],
+      Precidence::And => [TokenKind::AndAnd],
       Precidence::Equality => [TokenKind::EqEq, TokenKind::NotEq],
       Precidence::Comparision => [TokenKind::Gt, TokenKind::GtEq, TokenKind::Lt, TokenKind::LtEq],
       Precidence::Sum => [TokenKind::Plus, TokenKind::Minus],
       Precidence::Product => [TokenKind::Multiply, TokenKind::Divide, TokenKind::Percent],
+      Precidence::Conversion => [TokenKind::As]
       Precidence::Unary => [TokenKind::Bang, TokenKind::Minus, TokenKind::BAnd],
       _ => None
     };

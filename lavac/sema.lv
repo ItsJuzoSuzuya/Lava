@@ -153,14 +153,18 @@ pub class Sema {
   func check_stmt(mut &self, mut stmt: &Statement) {
     match stmt.kind {
       StmtKind::Assignment(var, rhs) => {
-        match self.variable(var) {
+        mut name = var.kind.to_string();
+        if var.kind is ExprKind::FieldAccess(_, struct_ref)
+          name = self.root_variable(struct_ref) ?? "undefined";
+
+        match self.variable(name) {
           Some(lhs) => {
             if !lhs.is_mut 
-              self.error(SemanticError::ReassignToImmutableVariable(var, stmt.span));
+              self.error(SemanticError::ReassignToImmutableVariable(name, stmt.span));
 
-            self.check_as(rhs, lhs.ty, "when assigning to '" + var + "'");
+            self.check_as(rhs, lhs.ty, "when assigning to '" + name + "'");
           }
-          None => self.unknown_variable(var, stmt.span)
+          None => self.unknown_variable(name, stmt.span)
         }
       } 
       StmtKind::Instantiation(name, type, value, is_mut) => {
@@ -501,9 +505,9 @@ pub class Sema {
     if struct_ref.kind is ExprKind::Identifier(name) && name == "init" {
       expr.ty = Type::Error;
       match self.init_params {
-        Some(params) => match params.find((p) => p.name == field) {
+        Some(params) => match params.find((p) => p.name == field.kind.to_string()) {
           Some(p) => expr.ty = p.type.type
-          None => self.error(SemanticError::UnknownInitParam(field, expr.span))
+          None => self.error(SemanticError::UnknownInitParam(field.kind.to_string(), expr.span))
         }
         None => self.error(SemanticError::InitOutsideField(expr.span))
       }
@@ -521,13 +525,13 @@ pub class Sema {
     match target {
       Type::Error => ()
       Type::Class(cls) => match self.classes.get(cls.to_string()) {
-        Some(c) => match c.fields.find((f) => f.name == field) {
+        Some(c) => match c.fields.find((f) => f.name == field.kind.to_string()) {
           Some(f) => expr.ty = f.type.type
-          None => self.unknown_field(field, cls.to_string(), expr.span)
+          None => self.unknown_field(field.kind.to_string(), cls.to_string(), expr.span)
         }
         None => self.unknown_class(cls.to_string(), expr.span)
       }
-      other => self.unknown_field(field, other.to_string(), struct_ref.span)
+      other => self.unknown_field(field.kind.to_string(), other.to_string(), struct_ref.span)
     }
   }
 
@@ -700,6 +704,17 @@ pub class Sema {
         return var;
     }
     return None;
+  }
+
+  func root_variable(mut &self, expr: &Expression) -> Option<String> {
+    match expr.kind {
+      ExprKind::Identifier(name) => name.clone()
+      ExprKind::FieldAccess(_, struct_ref) => self.root_variable(struct_ref)
+      _ => {
+        self.error(SemanticError::NotAssignable(expr.span));
+        return None;
+      }
+    }
   }
 
   func error(mut &self, err: SemanticError) {

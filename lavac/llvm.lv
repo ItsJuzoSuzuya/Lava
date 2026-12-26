@@ -300,10 +300,16 @@ pub extern type Builder: LLVMBuilderRef {
 
   /// Widens the int `value` to the int type `ty`: a signed one keeps its 
   /// sign, an unsigned one gets zeros
-  pub func build_int_extend(&self, value: Value, ty: Type, signed: bool, name: &String) -> Value {
+  pub func build_int_extend(&self, value: Value, ty: Type, signed: bool) -> Value {
     return signed
-      ? LLVMBuildSExt(self, value, ty, name)
-      : LLVMBuildZExt(self, value, ty, name);
+      ? LLVMBuildSExt(self, value, ty, "sext")
+      : LLVMBuildZExt(self, value, ty, "sext");
+  }
+
+  /// Shortens the int `value` to the int type `ty`
+  /// Basically cuts of the bits
+  pub func build_trunc(&self, value: Value, ty: Type) -> Value {
+    return LLVMBuildTrunc(self, value, ty, "trunc");
   }
 }
 

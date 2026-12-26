@@ -6,7 +6,8 @@ import std::vector::{Vector};
 
 pub enum BinaryOp {
   Add, Sub, Mul, Div, Rem,
-  Eq, NotEq, Lt, LtEq, Gt, GtEq;
+  Eq, NotEq, Lt, LtEq, Gt, GtEq,
+  Or, And
 
   pub func from_token(kind: TokenKind) -> BinaryOp {
     match kind {
@@ -21,8 +22,10 @@ pub enum BinaryOp {
       TokenKind::LtEq => BinaryOp::LtEq,
       TokenKind::Gt => BinaryOp::Gt,
       TokenKind::GtEq => BinaryOp::GtEq,
+      TokenKind::OrOr => BinaryOp::Or,
+      TokenKind::AndAnd => BinaryOp::And,
 
-      kind => panic("Provided token cant be used as an unary operator: " + kind.to_string())
+      kind => panic("Provided token can't be used as an binary operator: " + kind.to_string())
     }
   }
 
@@ -42,6 +45,9 @@ pub enum BinaryOp {
       // equality: any two values of the same type give a bool
       BinaryOp::Eq | BinaryOp::NotEq =>
         !lhs.conflicts(rhs) ? Type::Boolean : None,
+
+      // or/and always gives bool
+      BinaryOp::Or | BinaryOp::And => Type::Boolean
     }
   }
 }
@@ -60,7 +66,8 @@ impl Print for BinaryOp {
       BinaryOp::LtEq => "<="
       BinaryOp::Gt => ">"
       BinaryOp::GtEq => ">="
-      
+      BinaryOp::Or => "||"
+      BinaryOp::And => "&&"
     }
   }
 }
