@@ -305,11 +305,9 @@ pub class Parser {
     if level == Precidence::Conversion {
       while level.has(self.peek().kind) {
         self.consume(); // 'as'
-        let rhs = self.parse_level(Precidence::Primary);
-        let ty = rhs.ty;
+        let rhs = self.parse_type();
         let span = lhs.span.to(rhs.span);
-        let ty_name = TypeName(rhs.ty, rhs.span);
-        lhs = Expression(ExprKind::Convert(unique(lhs), ty_name), span, ty);
+        lhs = Expression(ExprKind::Convert(unique(lhs), rhs), span, rhs.type);
       }
       return lhs;
     }
@@ -328,7 +326,22 @@ pub class Parser {
 
   func parse_postfix(mut &self) -> Expression {
     mut expr = self.parse_primary();
-    while self.peek().kind == TokenKind::Dot {
+    while self.peek().kind is TokenKind::Dot || self.peek().kind is TokenKind::LBracket {
+      if self.peek().kind is TokenKind::LBracket {
+        self.consume();
+        let index = self.parse_primary();
+        let end = self.peek().span;
+        self.expect(TokenKind::RBracket);
+
+        let span = expr.span.to(end);
+        if index.kind is ExprKind::IntLiteral(int) 
+          expr = Expression(ExprKind::IndexAccess(unique(expr), int as uint64), span, Type::Void);
+        else 
+          self.error(ParseError::ExpectedIntegerLiteral(index.span));
+
+        continue;
+      }
+
       self.consume(); // '.'
       let ident = self.parse_identifier();
       let span = expr.span.to(ident.span);

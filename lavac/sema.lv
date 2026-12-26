@@ -236,6 +236,7 @@ pub class Sema {
           expr.kind = ExprKind::IntLiteral(length);
       }
       ExprKind::FieldAccess => self.check_access(expr),
+      ExprKind::IndexAccess => self.check_index(expr),
 
       ExprKind::BinaryExpr(lhs, op, rhs) => {
         self.check_expr(lhs, expected);
@@ -533,6 +534,13 @@ pub class Sema {
       }
       other => self.unknown_field(field.kind.to_string(), other.to_string(), struct_ref.span)
     }
+  }
+
+  func check_index(mut &self, mut expr: &Expression is IndexAccess) {
+    expr.kind bind ExprKind::IndexAccess(target, index);
+
+    self.check_expr(target);
+    expr.ty = target.ty;
   }
 
   func check_array(mut &self, mut expr: &Expression.kind is Array, expected: Option<Type>) {

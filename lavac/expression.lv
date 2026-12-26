@@ -37,6 +37,19 @@ pub class Expression {
             ctx.bug("the target does not have the field: '" + field_name + "'", target.span);
         return ctx.builder.build_struct_gep(target.ty.to_llvm(ctx), address, index as uint32);
       }
+      ExprKind::IndexAccess(target, index) => {
+        // Where the elements start: an array holds them itself, a Buffer points to them
+        let data = match target.ty {
+          Type::Array => target.codegen_address(ctx) ?? ctx.bug("the array has no address", target.span)
+          Type::Buffer => {
+            let buffer = target.codegen(ctx) ?? ctx.bug("the buffer has no value", target.span);
+            ctx.builder.extract_value(buffer, 0)
+          }
+          _ => ctx.bug("only arrays and buffers can be indexed", target.span)
+        };
+        let i = ctx.context.int_type(64).const_int(index, false);
+        return ctx.builder.build_gep(self.ty.to_llvm(ctx), data, &[i]);
+      }
       _ => {
         let value = self.codegen(ctx) ?? ctx.bug("the value has no value", self.span);
         let address = ctx.builder.build_alloca(self.ty.to_llvm(ctx), "tmp");
@@ -267,6 +280,11 @@ pub class Expression {
     return ctx.builder.extract_value(value, index as uint32);
   }
 
+  func codegen_index_access(&self, mut ctx: &CodegenContext) -> Option<Value> {
+    let address = self.codegen_address(ctx) ?? ctx.bug("the target has no address", self.span);
+    return ctx.builder.build_load(self.ty.to_llvm(ctx), address, "elem");
+  }
+
   func codegen_copy(&self, mut ctx: &CodegenContext, expr: &Expression) -> Option<Value> {
     let address = expr.codegen(ctx) ?? ctx.bug("the copied value has no value", expr.span);
     return ctx.builder.build_load(expr.ty.to_llvm(ctx), address, "copy");
@@ -367,6 +385,7 @@ impl Codegen for Expression {
       ExprKind::Identifier(name) => self.codegen_identifier(ctx, name)
       ExprKind::FunctionCall(method, receiver, args) => self.codegen_call(ctx, method, receiver, args)
       ExprKind::FieldAccess(field, struct_ref) => self.codegen_field_access(ctx, field, struct_ref)
+      ExprKind::IndexAccess => self.codegen_index_access(ctx)
 
       ExprKind::Copy(expr) => self.codegen_copy(ctx, expr)
 
@@ -415,6 +434,10 @@ pub enum ExprKind {
     field: Unique<Expression>,
     struct_ref: Unique<Expression>
   }
+  IndexAccess => {
+    target: Unique<Expression>,
+    index: uint64,
+  }
 
   Copy => Unique<Expression>,
 
@@ -453,6 +476,7 @@ impl Print for ExprKind {
         ? rec.kind.to_string() + "." + function 
         : function
       ExprKind::FieldAccess(field, struct_ref) => struct_ref.kind.to_string() + "." + field.kind.to_string()
+      ExprKind::IndexAccess(target, index) => target.kind.to_string() + "[" + index.to_string() + "]"
 
       ExprKind::Copy(expr) => "copy " + expr.kind.to_string()
 

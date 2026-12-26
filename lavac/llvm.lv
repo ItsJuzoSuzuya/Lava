@@ -160,6 +160,15 @@ pub extern type Builder: LLVMBuilderRef {
     return LLVMBuildLoad2(self, llvm_type, address, name);
   }
 
+  /// The address `indices` steps away from `address`. The first index counts
+  /// values of type `ty`, like element `i` of a Buffer for `[i]` with `ty` its
+  /// element type. Each further index goes into that value, like `[0, i]` for
+  /// element `i` of an array with `ty` the array's type. Only computes it, read
+  /// or write the element with [`Builder::build_load`] or [`Builder::build_store`]
+  pub func build_gep(&self, ty: Type, address: Value, indices: &[Value]) -> Value {
+    return LLVMBuildGEP2(self, ty, address, indices, indices.len() as uint32, "elem");
+  }
+
   /// The address of field `index` of the struct of type `ty` at `address`. Only
   /// computes it, read or write the field with [`Builder::build_load`] or [`Builder::build_store`]
   pub func build_struct_gep(&self, ty: Type, address: Value, index: uint32) -> Value {
