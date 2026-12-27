@@ -1,5 +1,6 @@
 import span;
 import std::string::{Print, char_to_string, float_to_string, int_to_string};
+import std::option::{Option};
 pub enum TokenKind {
   BoolTy,
   BufferTy,
@@ -101,6 +102,7 @@ pub enum TokenKind {
   pub func from_string(token: &String) -> TokenKind {
     match token {
         "bool"          => TokenKind::BoolTy,
+        "byte"          => TokenKind::UInt8Ty,
         "Buffer"        => TokenKind::BufferTy,
         "char"          => TokenKind::CharTy,
         "float32"       => TokenKind::Float32Ty,
@@ -141,6 +143,24 @@ pub enum TokenKind {
         "import"        => TokenKind::Import,
         "as"            => TokenKind::As,
         _               => TokenKind::Identifier(token.clone())
+    }
+  }
+
+  pub func from_double(first: char, second: char) -> Option<TokenKind> {
+    match (first, second) {
+        ('&', '&') => TokenKind::AndAnd,
+        ('|', '|') => TokenKind::OrOr,
+        ('-', '>') => TokenKind::Arrow,
+        (':', ':') => TokenKind::ColonColon,
+        ('=', '=') => TokenKind::EqEq,
+        ('!', '=') => TokenKind::NotEq,
+        ('=', '>') => TokenKind::ThickArrow,
+        ('>', '=') => TokenKind::GtEq,
+        ('<', '=') => TokenKind::LtEq,
+        ('+', '=') => TokenKind::PlusEq,
+        ('-', '=') => TokenKind::MinusEq,
+        ('.', '.') => TokenKind::DotDot
+        _ => None
     }
   }
 

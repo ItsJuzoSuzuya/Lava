@@ -65,8 +65,10 @@ pub class Sema {
       return;
     }
 
-    if methods.find((m) => m.name == decl.name) is None
-      self.functions.set(decl.name, SemaFunction(Type::Class(decl.name), fields.map((f) => f.type.type), decl.vis));
+    if methods.find((m) => m.name == decl.name) is None {
+      let field_types = fields.map((f) => f.type.type);
+      self.functions.set(decl.name, SemaFunction(Type::Class(decl.name), field_types, decl.vis));
+    }
 
     self.classes.set(decl.name, SemaClass(fields.clone(), copies));
     methods.for_each((m) => self.declare_decl(m));
@@ -79,11 +81,15 @@ pub class Sema {
   /// - [`SemanticError::DeclarationExistsAlready`] if a function with that name exists already.
   func declare_constructor(mut &self, decl: &Declaration is Construct) {
     decl.ty bind DeclarationType::Construct(target, args, _);
+
     if self.functions.get(target) is Some {
       self.error(SemanticError::DeclarationExistsAlready("function", decl.name, decl.span));
       return;
     }
-    self.functions.set(decl.name, SemaFunction(Type::Class(target), args.map((a) => a.type.type), decl.vis))
+
+    let arg_types = args.map((a) => a.type.type);
+    let constructor_func = SemaFunction(Type::Class(target), arg_types, decl.vis);
+    self.functions.set(decl.name, constructor_func);
   }
 
   /// Store the functions `return_ty`, its `args` types and its [`Visibility`]
@@ -92,8 +98,8 @@ pub class Sema {
   /// # Errors
   /// - [`SemanticError::DeclarationExistsAlready`] if a function with that name exists already.
   func declare_function(mut &self, decl: &Declaration is Function) {
-    decl.ty bind DeclarationType::Function(args, _, return_ty, _);
-    let name = decl.full_name();
+    decl.ty bind DeclarationType::Function(args, variadic, _, return_ty, _, external);
+    let name = external ?? decl.full_name();
     if self.functions.get(name) is Some {
       self.error(SemanticError::DeclarationExistsAlready("function", name, decl.span));
       return;
@@ -298,7 +304,12 @@ pub class Sema {
 
   func check_decl(mut &self, mut decl: &Declaration) {
     match decl.ty {
-      DeclarationType::Function(args, block, return_ty, _) => {
+      DeclarationType::Function(args, _, block, return_ty, _, external) => {
+        if external is Some && block is Some {
+          self.error(SemanticError::ExternWithBody(decl.name, decl.span));
+          return;
+        }
+
         // A trait method without a body has nothing to check
         mut body = block ?? return;
         let fn_ty = return_ty is Some(ty) ? ty.type : Type::Void;
@@ -405,7 +416,7 @@ pub class Sema {
   /// The body isn't checked against `return_ty` here, that's [`Sema::check_decl`]. 
   pub func check_decl_ty(mut &self, mut ty: &DeclarationType) {
     match ty {
-      DeclarationType::Function(args, _, return_ty, _) => {
+      DeclarationType::Function(args, _, _, return_ty, _, _) => {
         for arg in args {
           // Its type comes from the parser, `&Self` in a trait
           if arg.name != "self"

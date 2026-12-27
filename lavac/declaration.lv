@@ -17,7 +17,7 @@ pub class Declaration {
   /// The name it's declared and called by: a method's has its type before it,
   /// `Point::show`. A free function's and a trait method's are just theirs
   pub func full_name(&self) -> String {
-    if self.ty is DeclarationType::Function(_, _, _, Some(parent)) && parent != "Self"
+    if self.ty is DeclarationType::Function(_, _, _, _, Some(parent), _) && parent != "Self"
       return parent + "::" + self.name;
     return self.name.clone();
   }
@@ -37,9 +37,9 @@ impl Codegen for Declaration {
         let fn_ty = type::Type::Class(cls).to_llvm(ctx).as_fn_type(ps, false);
         return ctx.module.add_function(self.name, fn_ty, Linkage::External);
       }
-      DeclarationType::Function(params, _, return_ty, _) => {
-        let ps = params.map((p) => p.type.type.to_llvm(ctx));
-        let fn_ty = return_ty is Some(ty) ? ty.type.to_llvm(ctx).as_fn_type(ps, false) : type::Type::Void.to_llvm(ctx).as_fn_type(ps, false);
+      DeclarationType::Function(args, variadic, _, return_ty, _, _) => {
+        let ps = args.map((p) => p.type.type.to_llvm(ctx));
+        let fn_ty = return_ty is Some(ty) ? ty.type.to_llvm(ctx).as_fn_type(ps, variadic) : type::Type::Void.to_llvm(ctx).as_fn_type(ps, false);
         return ctx.module.add_function(self.full_name(), fn_ty, Linkage::External);
       },
       DeclarationType::Impl(_, _, methods) => {
@@ -66,11 +66,14 @@ pub enum DeclarationType {
   }
   /// `block` is `None` for a trait method without a body.
   /// `parent` is the type a method belongs to, `Self` in a trait
+  /// `external` is the c function name of an external function, `block` must be None
   Function => {
     args: Vector<FuncArg>,
+    variadic: bool,
     block: Option<Block>,
     return_ty: Option<TypeName>,
     parent: Option<String>,
+    external: Option<String>
   }
   Impl => {
     trait_name: Token,

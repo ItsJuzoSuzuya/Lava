@@ -13,7 +13,11 @@ pub class Statement {
   pub span: Span;
 
   func codegen_function(&self, mut ctx: &CodegenContext, decl: &Declaration is Function) {
-    decl.ty bind DeclarationType::Function(args, block, _, _);
+    decl.ty bind DeclarationType::Function(args, variadic, block, _, _, external);
+
+    // external functions have no body in lava and are already compiled in libc
+    if external is Some return;
+
     let body = block ?? ctx.bug("function '" + decl.full_name() + "' has no body", decl.span);
     let (fun, _) = ctx.module.get_function(decl.full_name()) ?? ctx.bug("function '" + decl.full_name() + "' wasn't declared", decl.span);
 
@@ -111,7 +115,9 @@ impl Codegen for Statement {
             ctx.context.create_struct(decl.name, fields.map((f) => f.type.type.to_llvm(ctx)));
             ctx.class_fields.set(decl.name, fields.map((f) => f.name));
             if methods.find((m) => m.ty is DeclarationType::Construct) is None {
-              let fun = ctx.module.add_function(decl.name, type::Type::Class(decl.name).to_llvm(ctx).as_fn_type(fields.map((f) => f.type.type.to_llvm(ctx)), false), Linkage::External);
+              let fields_ty = fields.map((f) => f.type.type.to_llvm(ctx));
+              let constr_ty = type::Type::Class(decl.name).to_llvm(ctx).as_fn_type(fields_ty, false);
+              let fun = ctx.module.add_function(decl.name, constr_ty, Linkage::External);
 
               let outside = ctx.builder.get_insert_block();
               let bb = ctx.context.append_basic_block(fun, "entry");

@@ -476,3 +476,18 @@ match k {
 --- output
 1
 2
+
+=== a static function of an enum takes several arguments
+enum Kind {
+  Eq,
+  Arrow,
+
+  pub func from_double(first: char, second: char) -> Kind {
+    return first == '-' && second == '>' ? Kind::Arrow : Kind::Eq;
+  }
+}
+print(Kind::from_double('-', '>') is Kind::Arrow);
+print(Kind::from_double('=', '=') is Kind::Arrow);
+--- output
+true
+false

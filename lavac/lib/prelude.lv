@@ -18,9 +18,9 @@
 ///
 /// More about strings, like `split`, `trim` and `int_to_string`, is in [`std::string`].
 pub class String {
-  bytes: Shared<Buffer<char>> = shared(bytes);
+  bytes: Shared<Buffer<char>> = shared(init.bytes);
   start: uint64 = 0;
-  length: uint64 = length;
+  length: uint64 = init.length;
 
   /// A string of the first `length` bytes of `bytes`.
   Constructor(bytes: Buffer<char>, length: uint64) {

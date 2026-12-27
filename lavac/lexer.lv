@@ -122,20 +122,7 @@ pub class Lexer {
 
   func symbol(&self) -> Option<(TokenKind, uint32)> {
     let next = self.position + 1 < self.source.len() ? self.following() : ' ';
-    let double = match (self.current(), next) {
-      ('&', '&') => Some(TokenKind::AndAnd),
-      ('|', '|') => Some(TokenKind::OrOr),
-      ('-', '>') => Some(TokenKind::Arrow),
-      (':', ':') => Some(TokenKind::ColonColon),
-      ('=', '=') => Some(TokenKind::EqEq),
-      ('!', '=') => Some(TokenKind::NotEq),
-      ('=', '>') => Some(TokenKind::ThickArrow),
-      ('>', '=') => Some(TokenKind::GtEq),
-      ('<', '=') => Some(TokenKind::LtEq),
-      ('+', '=') => Some(TokenKind::PlusEq),
-      ('-', '=') => Some(TokenKind::MinusEq),
-      _ => None,
-    };
+    let double = TokenKind::from_double(self.current(), next);
     if double is Some(kind) return Some(kind, 2 as uint32);
 
     let single = match self.current() {

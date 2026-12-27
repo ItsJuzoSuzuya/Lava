@@ -5149,11 +5149,13 @@ impl Sema {
             }
         }
         // `Shape::Rect(w, h)` gives the variant the tuple `(w, h)`, like `Shape::Rect((w, h))`.
-        // The parser sees a call with several arguments, like `fs::write(path, text)`
+        // The parser sees a call with several arguments, like `fs::write(path, text)`.
+        // A static function of the enum, like `Kind::from(a, b)`, stays a call
         if let ExprKind::FunctionCall { name, receiver: None, params, type_args, .. } = &mut expr.kind {
             let variant = name.rsplit_once("::").filter(|_| params.len() > 1).and_then(|(owner, tag)| {
                 let resolved = self.aliases.get(owner).cloned().unwrap_or_else(|| owner.to_string());
-                self.is_enum_name(&resolved).then(|| (owner.to_string(), tag.to_string()))
+                (self.is_enum_name(&resolved) && self.static_function(owner, tag).is_none())
+                    .then(|| (owner.to_string(), tag.to_string()))
             });
             if let Some((owner, tag)) = variant {
                 let payload = Expr::new(ExprKind::Tuple(std::mem::take(params)), span.clone());

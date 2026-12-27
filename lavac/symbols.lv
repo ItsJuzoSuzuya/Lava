@@ -2,6 +2,7 @@ import type;
 import std::vector::{Vector};
 import declaration;
 import std::hashmap::{HashMap};
+import std::option::{Option};
 pub struct SemaVariable {
   pub ty: Type;
   pub is_mut: bool;
@@ -11,6 +12,7 @@ pub class SemaFunction {
   pub ret: Type;
   pub args: Vector<Type>;
   pub vis: Visibility;
+  pub external: Option<String> = None;
 }
 
 pub class SemaClass {

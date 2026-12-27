@@ -147,6 +147,11 @@ pub enum SemanticError {
     method: String,
     span: Span
   },
+  /// `extern func f() { ... }`, the body of an extern function is in C
+  ExternWithBody => {
+    function: String,
+    span: Span
+  },
   FieldWithoutValue => {
     field: String,
     span: Span
@@ -253,6 +258,7 @@ pub enum SemanticError {
       SemanticError::DeclarationExistsAlready(ctx, decl, _) => ctx + " '" + decl + "' already exists"
       SemanticError::DuplicateImpl(trait_name, ty, _) => "'" + ty + "' implements '" + trait_name + "' already"
       SemanticError::DuplicateMethod(method, _) => "'" + method + "' exists already, a type can't have two methods with the same name"
+      SemanticError::ExternWithBody(function, _) => "extern function '" + function + "' can't have a body, it's in the library it comes from"
       SemanticError::FieldWithoutValue(field, _) => "field '" + field + "' has no value, give it a default or a constructor parameter named '" + field + "'"
       SemanticError::IfBranchMismatch(then_ty, else_ty, _) => "'if' and 'else' have different types: 'if' gives '" + then_ty.to_string() + "', but 'else' gives '" + else_ty.to_string() + "'"
       SemanticError::InitOutsideField(_) => "`init` only exists in a field's default, where it holds the constructor's parameters"
@@ -291,6 +297,7 @@ pub enum SemanticError {
       SemanticError::DeclarationExistsAlready(_, _, span) => span
       SemanticError::DuplicateImpl(_, _, span) => span
       SemanticError::DuplicateMethod(_, span) => span
+      SemanticError::ExternWithBody(_, span) => span
       SemanticError::FieldWithoutValue(_, span) => span
       SemanticError::IfBranchMismatch(_, _, span) => span
       SemanticError::InitOutsideField(span) => span
