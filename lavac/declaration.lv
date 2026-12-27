@@ -17,8 +17,9 @@ pub class Declaration {
   /// The name it's declared and called by: a method's has its type before it,
   /// `Point::show`. A free function's and a trait method's are just theirs
   pub func full_name(&self) -> String {
-    if self.ty is DeclarationType::Function(_, _, _, _, Some(parent), _) && parent != "Self"
+    if self.ty is DeclarationType::Function(_, _, _, _, Some(parent), _) && parent != "Self" {
       return parent + "::" + self.name;
+    }
     return self.name.clone();
   }
 }

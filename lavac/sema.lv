@@ -458,7 +458,7 @@ pub class Sema {
 
     self.check_expr(rec);
     
-    if rec.ty is Type::Array(_, length) {
+    if rec.ty.method_owner() is Type::Array(_, length) {
       if method == "len" {
         expr.kind = ExprKind::IntLiteral(length);
         expr.ty = Type::Int(32, false);
@@ -466,6 +466,11 @@ pub class Sema {
         self.unknown_method(rec.ty, method, expr.span);
         expr.ty = Type::Error;
       }
+      return;
+    }
+
+    if rec.ty.method_owner() is Type::Buffer && method == "capacity" {
+      expr.ty = Type::Int(64, false);
       return;
     }
     
@@ -663,7 +668,7 @@ pub class Sema {
     expr.kind bind ExprKind::FunctionCall(method, receiver, _);
     match receiver {
       Some(rec) => {
-        let owner = rec.ty.deref().to_string();
+        let owner = rec.ty.method_owner().to_string();
         return owner + "::" + method;
       }
       None => return method

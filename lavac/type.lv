@@ -38,13 +38,22 @@ pub enum Type {
     }
   }
 
+  /// Strips [`Type::Ref`] and returns the inner type
   pub func deref(&self) -> &Type {
     match self {
-      Type::Ref(inner) => &inner
+      Type::Ref(inner) => inner.deref()
       other => &other
     }
   }
 
+  /// Strips [`Type::Ref`], [`Type::Ref`] and returns the inner type
+  pub func method_owner(&self) -> &Type {
+    match self {
+      Type::Ref(inner) => inner.method_owner()
+      Type::Shared(inner) => inner.method_owner()
+      other => &other
+    }
+  }
 
   pub func formatter(&self) -> Option<String> {
     match self {

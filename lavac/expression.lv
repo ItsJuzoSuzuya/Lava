@@ -255,6 +255,9 @@ pub class Expression {
   }
 
   func codegen_call(&self, mut ctx: &CodegenContext, method: &String, receiver: &Option<Unique<Expression>>, args: &Vector<Expression>) -> Option<Value> {
+    if method == "capacity" && receiver is Some(rec) && rec.ty.method_owner() is Type::Buffer
+      return self.codegen_capacity(ctx, rec);
+  
     mut values = Vector<Value>();
     if receiver is Some(rec) 
       values.push(rec.codegen(ctx) ?? ctx.bug("the receiver has no value", rec.span));
@@ -278,6 +281,25 @@ pub class Expression {
     }
     let index = ctx.field_index(field_name, struct_ref.ty.to_string()) ?? ctx.bug("'" + struct_ref.ty.to_string() + "' has no field '" + field_name + "'", self.span);
     return ctx.builder.extract_value(value, index as uint32);
+  }
+
+  func codegen_capacity(&self, mut ctx: &CodegenContext, rec: &Expression) -> Option<Value> {
+    let ty = rec.ty.method_owner().to_llvm(ctx);
+    let value = rec.codegen(ctx) ?? ctx.bug("the buffer has no value", rec.span);
+    match rec.ty {
+      Type::Buffer => return ctx.builder.extract_value(value, 1)
+      Type::Ref => {
+        let at = ctx.builder.build_struct_gep(ty, value, 1);
+        return ctx.builder.build_load(ctx.context.int_type(64), at, "capacity");
+      }
+      Type::Shared => {
+        let block_ty = ctx.context.struct_type(&[ctx.context.int_type(64), ty]);
+        let in_block = ctx.builder.build_struct_gep(block_ty, value, 1);
+        let at = ctx.builder.build_struct_gep(ty, in_block, 1);
+        return ctx.builder.build_load(ctx.context.int_type(64), at, "capacity");
+      }
+      kind => ctx.bug("no capacity on '" + kind.to_string() + "'", rec.span)
+    }
   }
 
   func codegen_index_access(&self, mut ctx: &CodegenContext) -> Option<Value> {

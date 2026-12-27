@@ -294,7 +294,8 @@ pub class Parser {
         }
       };
       // `self` in a trait is the type implementing it
-      methods.push(self.parse_function(fun_vis, target.type.to_string()));
+      let owner = target.type.to_string();
+      methods.push(self.parse_function(fun_vis, owner));
     }
     self.expect(TokenKind::RBrace);
 
