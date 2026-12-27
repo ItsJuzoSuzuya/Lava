@@ -1849,8 +1849,14 @@ impl Parser {
                 };
                 Some(Type::Function { params, ret: Box::new(ret) })
             }
-            Token::Identifier(name) => {
+            Token::Identifier(mut name) => {
                 self.consume();
+                // A type of a module, like `env::Args`, as in `parse_type`
+                if matches!(self.peek().0, Token::ColonColon) {
+                    self.consume(); // '::'
+                    let (Token::Identifier(item), _) = self.next_token() else { return None };
+                    name = format!("{}::{}", name, item);
+                }
                 if self.type_params.contains(&name) {
                     return Some(Type::Param(name));
                 }

@@ -315,3 +315,16 @@ pub class Point {
 bool
 int
 7
+
+=== a generic call takes a type of a module
+import std::vector::{Vector};
+import things;
+mut all = Vector<things::Thing>();
+all.push(things::Thing(1));
+print(all.len());
+--- file things.lv
+pub class Thing {
+  pub x: int32;
+}
+--- output
+1

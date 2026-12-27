@@ -9,6 +9,7 @@ pub struct SemaVariable {
 }
 
 pub class SemaFunction {
+  pub module: String;
   pub ret: Type;
   pub args: Vector<Type>;
   pub vis: Visibility;

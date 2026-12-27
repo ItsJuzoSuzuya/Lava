@@ -13,6 +13,7 @@ import std::mem::{replace};
 
 pub class Sema {
   pub errors: &Vector<SemanticError>;
+  pub current_module: String;
 
   fn_ctx: FunctionCtx = FunctionCtx(Type::Int(32, true)); 
   functions: HashMap<String, SemaFunction> = HashMap();
@@ -53,7 +54,7 @@ pub class Sema {
     }
   }
 
-  /// Store the classes `fields` in [`Sema::classes`] and declares its methods.
+  /// Store the classes `fields` in [`Sema::classes`] and declares its methods in `module`.
   ///
   /// # Errors
   /// - [`SemanticError::DeclarationExistsAlready`] if a class with its name exists already
@@ -67,7 +68,7 @@ pub class Sema {
 
     if methods.find((m) => m.name == decl.name) is None {
       let field_types = fields.map((f) => f.type.type);
-      self.functions.set(decl.name, SemaFunction(Type::Class(decl.name), field_types, decl.vis));
+      self.functions.set(decl.name, SemaFunction(self.current_module, Type::Class(decl.name), field_types, decl.vis));
     }
 
     self.classes.set(decl.name, SemaClass(fields.clone(), copies));
@@ -88,7 +89,7 @@ pub class Sema {
     }
 
     let arg_types = args.map((a) => a.type.type);
-    let constructor_func = SemaFunction(Type::Class(target), arg_types, decl.vis);
+    let constructor_func = SemaFunction(self.current_module, Type::Class(target), arg_types, decl.vis);
     self.functions.set(decl.name, constructor_func);
   }
 
@@ -105,7 +106,7 @@ pub class Sema {
       return;
     }
     let ty = return_ty is Some(ty) ? ty.type : Type::Void;
-    self.functions.set(name, SemaFunction(ty, args.map((a) => a.type.type), decl.vis))
+    self.functions.set(name, SemaFunction(self.current_module, ty, args.map((a) => a.type.type), decl.vis))
   }
 
   func declare_impl(mut &self, decl: &Declaration is Impl) {
@@ -482,10 +483,9 @@ pub class Sema {
     expr.kind bind ExprKind::FunctionCall(method, receiver, args);
 
     let skip: uint64 = receiver is Some ? 1 : 0;
-    let owner = func_name.split(':')[0];
     match self.functions.get(func_name) {
       Some(function) => {
-        if function.vis is Visibility::Private && self.current_class is Some(cls) && owner != cls 
+        if function.vis is Visibility::Private && self.current_module != function.module 
           self.error(SemanticError::PrivateFunctionCall(func_name, expr.span));
 
         if args.len() + skip != function.args.len() {

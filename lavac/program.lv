@@ -33,15 +33,20 @@ pub class Program {
 
 
     mut sema_errs = Vector<SemanticError>();
-    mut sema = Sema(&sema_errs);
-    for ast in asts {
-      sema.declare(ast);
+    mut sema = Sema(&sema_errs, "main");
+    mut i: uint64 = 0;
+    while i != asts.len() {
+      sema.current_module = graph.modules[i].full_name;
+      sema.declare(asts[i]);
+      i += 1;
     }
     for ast in asts {
       sema.check_signatures(ast);
     }
+
     mut i: uint64 = 0;
     while i < asts.len() {
+      sema.current_module = graph.modules[i].full_name;
       sema.check(asts[i]);
       for err in sema_errs.drain() {
         let location = Location(graph.modules[i].path, err.span());
