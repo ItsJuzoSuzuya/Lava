@@ -423,7 +423,9 @@ pub fn codegen_match<'ctx>(
         Pattern::Or(alternatives) => !alternatives.iter().any(refutable_payload),
         pattern => !refutable_payload(pattern),
     });
-    if !payloads_always_match || (!is_enum && !matches!(scrutinee_ty, Type::Int { .. } | Type::Bool | Type::Char)) {
+    // A switch jumps straight to an arm, but an arm whose guard is false has to go on to the next one
+    let has_guard = arms.iter().any(|arm| arm.guard.is_some());
+    if has_guard || !payloads_always_match || (!is_enum && !matches!(scrutinee_ty, Type::Int { .. } | Type::Bool | Type::Char)) {
         codegen_chain_match(ctx, scrutinee, arms, result);
         return;
     }
@@ -608,7 +610,8 @@ fn push_case<'ctx>(cases: &mut Vec<(IntValue<'ctx>, BasicBlock<'ctx>)>, value: I
 }
 
 /// Generates a match that tests one arm after the other, for scrutinees that
-/// can't be switched on, like arrays, vectors and strings.
+/// can't be switched on, like arrays, vectors and strings, and for arms with
+/// a guard, which go on to the next arm if it's false.
 fn codegen_chain_match<'ctx>(ctx: &mut CodegenContext<'ctx>, scrutinee: &Expr, arms: &[MatchArm], result: Option<PointerValue<'ctx>>) {
     let function = ctx.builder.get_insert_block().and_then(|b| b.get_parent()).expect("match outside of a function");
     let ty = match &scrutinee.ty {
@@ -631,6 +634,20 @@ fn codegen_chain_match<'ctx>(ctx: &mut CodegenContext<'ctx>, scrutinee: &Expr, a
         ctx.builder.position_at_end(arm_bb);
         let prev_scope = ctx.scope.clone();
         bind_pattern(ctx, &arm.pattern, place, &ty);
+        if let Some(guard) = &arm.guard {
+            // Values an `is` in the guard matched live until the match ends, like in an `if`.
+            // Its temporaries are freed right away, the next arm never gets them
+            let is_mark = ctx.pending_is.len();
+            let temporaries = ctx.temporaries.len();
+            ctx.keep_is_bindings = true;
+            let holds = guard.codegen(ctx).unwrap().into_int_value();
+            ctx.drop_temporaries(temporaries);
+            let guarded_bb = ctx.context.append_basic_block(function, "guard_holds");
+            ctx.builder.build_conditional_branch(holds, guarded_bb, next_bb).unwrap();
+            ctx.builder.position_at_end(guarded_bb);
+            bind_is_patterns(ctx, is_mark);
+            ctx.pending_is.truncate(is_mark);
+        }
         codegen_value_block(ctx, &arm.block, merge_bb, result);
         ctx.scope = prev_scope;
         ctx.builder.position_at_end(next_bb);

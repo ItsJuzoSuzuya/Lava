@@ -7,7 +7,6 @@ import std::vector::{Vector};
 import std::result::{Result};
 import expression;
 import type;
-import precidece;
 import operators;
 import span;
 import diagnostic;
@@ -306,11 +305,11 @@ pub class Parser {
     return self.parse_level();
   }
 
-  pub func parse_level(mut &self, level: Precidence = Precidence::Or) -> Expression {
-    if level == Precidence::Primary 
+  pub func parse_level(mut &self, level: Precedence = Precedence::Or) -> Expression {
+    if level == Precedence::Primary
       return self.parse_postfix();
 
-    if level == Precidence::Unary {
+    if level == Precedence::Unary {
       if !level.has(self.peek().kind) 
         return self.parse_level(level.next());
 
@@ -322,7 +321,7 @@ pub class Parser {
     }
 
     mut lhs = self.parse_level(level.next());
-    if level == Precidence::Conversion {
+    if level == Precedence::Conversion {
       while level.has(self.peek().kind) {
         self.consume(); // 'as'
         let rhs = self.parse_type();
@@ -446,7 +445,6 @@ pub class Parser {
 
   func parse_if(mut &self) -> Expression {
     let condition = self.parse_expr();
-    mut if_body = Block(Vector(), None);
     let if_body = match self.peek().kind {
       TokenKind::LBrace => {
         self.consume();

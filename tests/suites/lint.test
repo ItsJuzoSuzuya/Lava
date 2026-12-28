@@ -126,6 +126,7 @@ pub func help() -> int32 {
   return 1;
 }
 --- lint
+helper.lv:1:10 unused_function: public function 'help' is never used in the program
 main.lv:1:8 unused_import: module 'helper' is imported but nothing from it is used
 
 === used import
@@ -218,6 +219,7 @@ import vector;
 mut v = Vector<int32>();
 v.push(1);
 print(v.get(0));
+v.clear();
 --- file vector.lv
 pub class Vector<T> {
   data: Buffer<T> = Buffer<T>(4);
@@ -528,3 +530,32 @@ pub struct Big {
 }
 --- lint
 main.lv:5:12 large_struct: 'Big' is a struct of about 144 bytes, it's copied on every use. Make it a class if that's too slow
+
+=== a public function or method no module uses is unused
+import lib;
+print(used());
+let c = C(1);
+print(c.shown());
+pub func in_main() -> int32 {
+  return 3;
+}
+--- file lib.lv
+pub func used() -> int32 {
+  return 1;
+}
+pub func dead() -> int32 {
+  return 2;
+}
+pub class C {
+  pub x: int32;
+  pub func shown(&self) -> int32 {
+    return self.x;
+  }
+  pub func also_dead(&self) -> int32 {
+    return self.x;
+  }
+}
+pub extern func abs(x: int32) -> int32;
+--- lint
+lib.lv:4:10 unused_function: public function 'dead' is never used in the program
+lib.lv:12:12 unused_method: public method 'also_dead' is never used in the program

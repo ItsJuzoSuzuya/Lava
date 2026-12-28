@@ -383,3 +383,334 @@ class B {
 let u: Unique<A> = unique(B { x: 1 });
 --- error
 does not match
+
+=== a binding moves out of the place the assignment overwrites
+import std::option::{Option};
+import std::vector::{Vector};
+class E { kind: K; name: String; }
+enum K {
+  Bin => { lhs: Unique<E>, rhs: Unique<E> },
+  Call => { recv: Option<Unique<E>>, args: Vector<E> },
+  Leaf,
+}
+func leaf(name: String) -> E { E(K::Leaf, name) }
+func describe(e: &E) {
+  match e.kind {
+    K::Call(recv, args) => {
+      recv bind Some(r) ?? return;
+      print(r.name + " called with " + args[0].name);
+    }
+    K::Bin(_, _) => print("bin"),
+    K::Leaf => print(e.name),
+  }
+}
+func rewrite(mut e: &E) {
+  match e.kind {
+    K::Bin(lhs, rhs) => {
+      mut args = Vector<E>();
+      args.push(rhs.get().clone());
+      e.kind = K::Call(Some(lhs), args);
+    }
+    _ => (),
+  }
+}
+mut e = E(K::Bin(unique(leaf("a")), unique(leaf("b"))), "top");
+rewrite(&e);
+describe(&e);
+--- output
+a called with b
+
+=== a binding moves out of an overwritten place only in the branch that runs
+import std::option::{Option};
+import std::vector::{Vector};
+class E { kind: K; name: String; }
+enum K {
+  Bin => { lhs: Unique<E>, rhs: Unique<E> },
+  Call => { recv: Option<Unique<E>>, args: Vector<E> },
+  Leaf,
+}
+func leaf(name: String) -> E { E(K::Leaf, name) }
+func describe(e: &E) {
+  match e.kind {
+    K::Call(recv, args) => {
+      recv bind Some(r) ?? return;
+      print(r.name + " called with " + args[0].name);
+    }
+    K::Bin(_, _) => print("bin"),
+    K::Leaf => print(e.name),
+  }
+}
+func rewrite(mut e: &E, call: bool) {
+  match e.kind {
+    K::Bin(lhs, _) => e.kind = call ? K::Call(Some(lhs), Vector<E>()) : K::Leaf,
+    _ => (),
+  }
+}
+mut a = E(K::Bin(unique(leaf("a")), unique(leaf("b"))), "top");
+rewrite(&a, false);
+describe(&a);
+--- output
+top
+
+=== a binding can't move out of a place that isn't overwritten
+import std::option::{Option};
+import std::vector::{Vector};
+class E { kind: K; name: String; }
+enum K {
+  Bin => { lhs: Unique<E>, rhs: Unique<E> },
+  Call => { recv: Option<Unique<E>>, args: Vector<E> },
+  Leaf,
+}
+func leaf(name: String) -> E { E(K::Leaf, name) }
+func describe(e: &E) {
+  match e.kind {
+    K::Call(recv, args) => {
+      recv bind Some(r) ?? return;
+      print(r.name + " called with " + args[0].name);
+    }
+    K::Bin(_, _) => print("bin"),
+    K::Leaf => print(e.name),
+  }
+}
+func rewrite(mut e: &E) {
+  match e.kind {
+    K::Bin(lhs, _) => e.name = lhs.get().name.clone(),
+    _ => (),
+  }
+  let x = 0;
+}
+func steal(mut e: &E) -> Option<Unique<E>> {
+  match e.kind {
+    K::Bin(lhs, _) => Some(lhs),
+    _ => None,
+  }
+}
+--- error
+can't move out of 'lhs', it's only borrowed
+
+=== a binding can't move out of an overwritten place if the assignment can leave halfway
+import std::option::{Option};
+import std::vector::{Vector};
+class E { kind: K; name: String; }
+enum K {
+  Bin => { lhs: Unique<E>, rhs: Unique<E> },
+  Call => { recv: Option<Unique<E>>, args: Vector<E> },
+  Leaf,
+}
+func leaf(name: String) -> E { E(K::Leaf, name) }
+func describe(e: &E) {
+  match e.kind {
+    K::Call(recv, args) => {
+      recv bind Some(r) ?? return;
+      print(r.name + " called with " + args[0].name);
+    }
+    K::Bin(_, _) => print("bin"),
+    K::Leaf => print(e.name),
+  }
+}
+func args(e: &E) -> Option<Vector<E>> { None }
+func rewrite(mut e: &E) -> int32 {
+  match e.kind {
+    K::Bin(lhs, _) => e.kind = K::Call(Some(lhs), args(e) ?? return 1),
+    _ => (),
+  }
+  0
+}
+--- error
+can't move out of 'lhs', it's only borrowed
+
+=== the overwritten place can't be used after a binding moved out of it
+import std::option::{Option};
+import std::vector::{Vector};
+class E { kind: K; name: String; }
+enum K {
+  Bin => { lhs: Unique<E>, rhs: Unique<E> },
+  Call => { recv: Option<Unique<E>>, args: Vector<E> },
+  Leaf,
+}
+func leaf(name: String) -> E { E(K::Leaf, name) }
+func describe(e: &E) {
+  match e.kind {
+    K::Call(recv, args) => {
+      recv bind Some(r) ?? return;
+      print(r.name + " called with " + args[0].name);
+    }
+    K::Bin(_, _) => print("bin"),
+    K::Leaf => print(e.name),
+  }
+}
+func args(e: &E) -> Vector<E> { Vector<E>() }
+func rewrite(mut e: &E) {
+  match e.kind {
+    K::Bin(lhs, _) => e.kind = K::Call(Some(lhs), args(e)),
+    _ => (),
+  }
+}
+--- error
+can't use 'e' here, a binding was moved out of 'e.kind' in this assignment
+
+=== bindings of an overwritten place are gone after the assignment
+import std::option::{Option};
+import std::vector::{Vector};
+class E { kind: K; name: String; }
+enum K {
+  Bin => { lhs: Unique<E>, rhs: Unique<E> },
+  Call => { recv: Option<Unique<E>>, args: Vector<E> },
+  Leaf,
+}
+func leaf(name: String) -> E { E(K::Leaf, name) }
+func describe(e: &E) {
+  match e.kind {
+    K::Call(recv, args) => {
+      recv bind Some(r) ?? return;
+      print(r.name + " called with " + args[0].name);
+    }
+    K::Bin(_, _) => print("bin"),
+    K::Leaf => print(e.name),
+  }
+}
+func rewrite(mut e: &E) {
+  match e.kind {
+    K::Bin(lhs, rhs) => {
+      e.kind = K::Call(Some(lhs), Vector<E>());
+      print(rhs.get().name);
+    }
+    _ => (),
+  }
+}
+--- error
+'rhs' is gone, it was part of 'e.kind', which got a new value on line
+
+=== take moves the value out of a unique
+class P { name: String; }
+let u = unique(P("inside"));
+let p = u.take();
+print(p.name);
+--- output
+inside
+
+=== take of a nested unique and a temporary
+class P { x: int32; }
+func make() -> Unique<P> { unique(P(5)) }
+let u = unique(unique(P(3)));
+let inner = u.take();
+print(inner.take().x);
+print(make().take().x);
+--- output
+3
+5
+
+=== take out of a field of a unique
+class P { name: String; }
+class B { inner: Unique<P>; }
+let b = B(unique(P("field")));
+let p = b.inner.take();
+print(p.name);
+--- output
+field
+
+=== an own take method is called through the unique
+class P {
+  x: int32;
+  func take(&self) -> int32 { self.x * 2 }
+}
+let u = unique(P(7));
+print(u.take());
+--- output
+14
+
+=== a unique is gone after take
+class P { x: int32; }
+let u = unique(P(1));
+let p = u.take();
+print(u.get().x);
+--- error
+use of moved value 'u'
+
+=== take needs the unique itself, not a reference
+class P { x: int32; }
+func f(u: &Unique<P>) -> P { u.take() }
+--- error
+'take' needs the 'Unique' itself to free it
+
+=== take moves a binding out of the place the assignment overwrites
+import std::option::{Option};
+import std::vector::{Vector};
+class E { kind: K; name: String; }
+enum K {
+  Bin => { lhs: Unique<E>, rhs: Unique<E> },
+  Call => { recv: Option<Unique<E>>, args: Vector<E> },
+  Leaf,
+}
+func rewrite(mut e: &E) {
+  match e.kind {
+    K::Bin(lhs, rhs) => e.kind = K::Call(Some(lhs), [rhs.take()]),
+    _ => (),
+  }
+}
+mut e = E(K::Bin(unique(E(K::Leaf, "a")), unique(E(K::Leaf, "b"))), "top");
+rewrite(&e);
+match e.kind {
+  K::Call(recv, args) => print(args[0].name),
+  _ => print("other"),
+}
+--- output
+b
+
+=== a reference is gone after what it points into moved
+class P { x: int32; }
+func eat(p: Unique<P>) {}
+let u = unique(P(1));
+let r = u.get();
+eat(u);
+print(r.x);
+--- error
+'r' is gone, it points into 'u', which was moved on line 5
+
+=== a reference is gone after take
+class P { x: int32; }
+let u = unique(P(1));
+let r = u.get();
+let p = u.take();
+print(r.x);
+--- error
+'r' is gone, it points into 'u', which was moved
+
+=== a reference is gone after its place got a new value
+class P { name: String; }
+mut p = P("a");
+let r = &p.name;
+p.name = "b";
+print(r);
+--- error
+'r' is gone, it points into 'p.name', which got a new value on line 4
+
+=== a reference stays after another field got a new value
+class P { name: String; age: int32; }
+mut p = P("a", 1);
+let r = &p.name;
+p.age = 2;
+print(r);
+--- output
+a
+
+=== a reference into a vector is gone after the vector moved
+import std::vector::{Vector};
+func eat(v: Vector<int32>) {}
+mut v = Vector<int32>();
+v.push(1);
+let r = v.get(0);
+eat(v);
+print(r);
+--- error
+'r' is gone, it points into 'v', which was moved
+
+=== a reference used before the move is fine
+class P { x: int32; }
+func eat(p: Unique<P>) {}
+let u = unique(P(1));
+let r = u.get();
+print(r.x);
+eat(u);
+--- output
+1

@@ -1321,3 +1321,25 @@ class P {
 let a = P(1) + P(2);
 --- error
 '+' doesn't work on 'P', it needs an impl like `impl Add<&P> for P`
+
+=== a trait named like one of the prelude replaces it, the standard library keeps the prelude's
+import std::vector::{Vector};
+pub trait Add {
+  pub func add(&self, other: &Self) -> Self;
+}
+struct P {
+  pub x: int32;
+}
+impl Add for P {
+  pub func add(&self, other: &P) -> P {
+    return P(self.x + other.x);
+  }
+}
+let q = P(2);
+print(P(1).add(&q).x);
+mut v = Vector<int32>();
+v.push(4);
+print(v.len());
+--- output
+3
+1

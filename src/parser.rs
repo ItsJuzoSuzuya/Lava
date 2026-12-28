@@ -466,6 +466,7 @@ impl Parser {
                 variant: variant.to_string(),
                 payload: binding.map(|name| Box::new(Pattern::name(&name, span.clone()))),
             },
+            guard: None,
             block: Block { stmts, value: None },
             span: span.clone(),
         };
@@ -547,7 +548,7 @@ impl Parser {
         ExprKind::Match { scrutinee: Box::new(scrutinee), arms }
     }
 
-    /// Parses a single match arm, `pattern => body`.
+    /// Parses a single match arm, `pattern => body` or `pattern && guard => body`.
     ///
     /// The body is a single expression, which is the arm's value, a single
     /// `return value`, `break` or `continue`, or a block `{ ... }` whose last
@@ -558,6 +559,13 @@ impl Parser {
     /// Panics if the arm contains a syntax error.
     fn parse_match_arm(&mut self) -> MatchArm {
         let (pattern, arm_span) = self.parse_pattern();
+        // `Some(x) && x > 0 =>`, the arm only runs if the condition holds too
+        let guard = if matches!(self.peek().0, Token::AndAnd) {
+            self.consume(); // '&&'
+            Some(Box::new(self.next_expression()))
+        } else {
+            None
+        };
         self.expect(Token::ThickArrow, "after match pattern");
 
         let leaving = |stmt: Stmt| Block { stmts: vec![stmt], value: None };
@@ -581,7 +589,7 @@ impl Parser {
             _ => Block::of_value(self.next_expression()),
         };
 
-        MatchArm { pattern, block, span: arm_span }
+        MatchArm { pattern, guard, block, span: arm_span }
     }
 
     /// Parses a block `{ ... }` whose last expression without `;` is its value,

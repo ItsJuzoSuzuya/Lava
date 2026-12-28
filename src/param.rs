@@ -98,7 +98,8 @@ fn expr_only_calls(expr: &Expr, name: &str, calls: bool) -> bool {
             && block_only_calls(then_block, name, calls)
             && else_block.as_ref().is_none_or(|block| block_only_calls(block, name, calls)),
         ExprKind::Match { scrutinee, arms } => expr_only_calls(scrutinee, name, calls)
-            && arms.iter().all(|arm| block_only_calls(&arm.block, name, calls)),
+            && arms.iter().all(|arm| arm.guard.as_ref().is_none_or(|guard| expr_only_calls(guard, name, calls))
+                && block_only_calls(&arm.block, name, calls)),
         ExprKind::Leave(stmt) => stmts_only_call(std::slice::from_ref(stmt.as_ref()), name, calls),
     }
 }

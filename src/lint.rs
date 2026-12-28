@@ -40,8 +40,20 @@ pub fn lint(index: &Index, modules: &[CheckedModule]) -> Vec<Warning> {
     let user_modules = || modules.iter().filter(|m| m.checked && m.path != module::prelude_path() && !m.name.starts_with("std::"));
     let checked: Vec<usize> = user_modules().filter_map(|m| index.file_index(&m.path)).collect();
 
+    // A `pub` function of an imported module can only be used by the program's other
+    // modules. When all of them are checked, one none of them uses is unused too. The main
+    // file comes last, nothing imports it, so its `pub` is for a program that may still come
+    let whole_program = modules.iter().all(|m| m.checked);
+    let imported: Vec<usize> = match user_modules().last() {
+        Some(main) if whole_program => user_modules()
+            .filter(|m| m.path != main.path)
+            .filter_map(|m| index.file_index(&m.path))
+            .collect(),
+        _ => Vec::new(),
+    };
+
     let mut warnings = Vec::new();
-    lint_names(index, &checked, &mut warnings);
+    lint_names(index, &checked, &imported, &mut warnings);
     lint_imports(index, &checked, &mut warnings);
     for module in user_modules() {
         let Some(file) = index.file_index(&module.path) else { continue };
@@ -57,7 +69,10 @@ pub fn lint(index: &Index, modules: &[CheckedModule]) -> Vec<Warning> {
 const LARGE_STRUCT: usize = 64;
 
 /// Unused, needlessly mutable and badly named declarations.
-fn lint_names(index: &Index, files: &[usize], warnings: &mut Vec<Warning>) {
+///
+/// `pub` functions and methods count as unused too in the files of `imported`,
+/// see [`lint`].
+fn lint_names(index: &Index, files: &[usize], imported: &[usize], warnings: &mut Vec<Warning>) {
     for def in &index.defs {
         let Some(file) = def.file.filter(|f| files.contains(f)) else { continue };
         // As written, without the module's name, like `help` for `helper::help`
@@ -110,6 +125,13 @@ fn lint_names(index: &Index, files: &[usize], warnings: &mut Vec<Warning>) {
             }
             DefKind::Method if !ignored && !used && !def.public && !def.in_trait => {
                 warn("unused_method", format!("method '{}' is never used", name));
+            }
+            // An extern function without a body is a binding to C, unused ones are fine
+            DefKind::Function if !ignored && !used && def.has_body && imported.contains(&file) => {
+                warn("unused_function", format!("public function '{}' is never used in the program", name));
+            }
+            DefKind::Method if !ignored && !used && def.has_body && !def.in_trait && imported.contains(&file) => {
+                warn("unused_method", format!("public method '{}' is never used in the program", name));
             }
             DefKind::Field if !ignored && !used && !def.public => {
                 warn("unused_field", format!("field '{}' is never read", name));
@@ -397,6 +419,9 @@ impl CodeLints<'_> {
             ExprKind::Match { scrutinee, arms } => {
                 self.expr(scrutinee);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.expr(guard);
+                    }
                     self.value_block(&arm.block);
                 }
             }

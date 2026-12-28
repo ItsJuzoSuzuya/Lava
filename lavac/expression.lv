@@ -118,11 +118,6 @@ pub class Expression {
   }
 
   func codegen_binary(&self, mut ctx: &CodegenContext, lhs: &Expression, op: BinaryOp, rhs: &Expression) -> Option<Value> {
-    if op is BinaryOp::Or 
-      self.codegen_or(ctx, lhs, rhs);
-    if op is BinaryOp::And
-      self.codegen_and(ctx, lhs, rhs);
-
     let l = lhs.codegen(ctx) ?? ctx.bug("the left operand has no value", lhs.span);
     let r = rhs.codegen(ctx) ?? ctx.bug("the right operand has no value", rhs.span);
     let signed = lhs.ty is Type::Int(_, true);
@@ -397,8 +392,11 @@ impl Codegen for Expression {
       ExprKind::NewShared(expr) => self.codegen_new_shared(ctx, expr)
       ExprKind::Ref(expr) => self.codegen_ref(ctx, expr)
       ExprKind::StringLiteral(string) => self.codegen_string(ctx, string)
-
-      ExprKind::BinaryExpr(lhs, op, rhs) => self.codegen_binary(ctx, lhs, op, rhs)
+      ExprKind::BinaryExpr(lhs, op, rhs) => match op { 
+        BinaryOp::Or => self.codegen_or(ctx, lhs, rhs)
+        BinaryOp::And => self.codegen_and(ctx, lhs, rhs)
+        _ => self.codegen_binary(ctx, lhs, op, rhs)
+      }
       ExprKind::Convert(expr, type) => self.codegen_conversion(ctx, expr, type)
       ExprKind::UnaryExpr(op, expr) => self.codegen_unary(ctx, op, expr)
 

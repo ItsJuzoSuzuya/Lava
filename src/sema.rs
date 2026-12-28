@@ -345,7 +345,8 @@ enum Owner {
     Variable(String),
     /// Something borrowed like `self.kind`, its bindings can't be moved out
     /// of. They may be changed if the reference may, like through a `mut &`.
-    Borrowed { mutable: bool },
+    /// `place` is its path like `self.kind`, if it's a place.
+    Borrowed { mutable: bool, place: Option<String> },
 }
 
 #[derive(Clone)]
@@ -448,6 +449,25 @@ pub struct Sema {
     /// Names that only borrow their value, like `self` or a binding of a match
     /// on `self.kind`. Moving out of them is an error, a `.clone()` copies.
     borrowed: HashSet<String>,
+    /// Borrowed match bindings by name with the place they're part of, like
+    /// `expr.kind` for `lhs` of `match expr.kind { BinaryExpr(lhs, ..) => .. }`
+    /// with a `mut expr: &Expr`. An assignment overwriting that place can move
+    /// them, see [`Sema::overwritten`].
+    binding_places: HashMap<String, String>,
+    /// The place the right side of the assignment being checked is assigned
+    /// to, like `expr.kind` in `expr.kind = Call(lhs)`, if the right side can't
+    /// leave halfway. Its old value is gone afterwards, so the right side may
+    /// move bindings out of it, see [`Sema::binding_places`].
+    overwritten: Option<String>,
+    /// Variables that are gone because what they point into was moved or got
+    /// a new value, with why, like "it was part of 'e.kind', which got a new
+    /// value", for the error when they're used afterwards. They count as moved.
+    gone: HashMap<String, String>,
+    /// Reference variables by name with the places they point into, like `u`
+    /// for `let r = u.get()` or `p.name` for `let r = &p.name`. Moving such a
+    /// place or giving it a new value frees what they point to, so they're
+    /// gone then, see [`Sema::refs_gone`].
+    ref_sources: HashMap<String, Vec<String>>,
     /// Match bindings by name with the variable owning the matched value.
     /// Moving out of a binding moves out of that variable.
     binding_roots: HashMap<String, String>,
@@ -586,6 +606,10 @@ struct Snapshot {
     method_target: Option<Type>,
     moved: HashSet<String>,
     borrowed: HashSet<String>,
+    binding_places: HashMap<String, String>,
+    overwritten: Option<String>,
+    gone: HashMap<String, String>,
+    ref_sources: HashMap<String, Vec<String>>,
     binding_roots: HashMap<String, String>,
     pattern_owner: Owner,
     borrowing: bool,
@@ -615,8 +639,8 @@ impl Sema {
             opaque_returns: Vec::new(),
             generic_functions: HashMap::new(), generic_types: HashMap::new(), type_instances: HashMap::new(),
             pending_instances: Vec::new(), instances: Vec::new(), type_subst: HashMap::new(), expected_type: None,
-            moved: HashSet::new(), moved_at: HashMap::new(), borrowed: HashSet::new(), binding_roots: HashMap::new(),
-            globals: HashSet::new(), used_globals: RefCell::new(HashSet::new()), in_lambda: false, in_ref_lambda: false, next_lambda_by_ref: false,
+            moved: HashSet::new(), moved_at: HashMap::new(), borrowed: HashSet::new(), binding_places: HashMap::new(), overwritten: None, gone: HashMap::new(), ref_sources: HashMap::new(),
+            binding_roots: HashMap::new(), globals: HashSet::new(), used_globals: RefCell::new(HashSet::new()), in_lambda: false, in_ref_lambda: false, next_lambda_by_ref: false,
             pattern_owner: Owner::Temporary, mutable_loops: HashSet::new(), is_bindings: Vec::new(), known: HashMap::new(), known_used: HashSet::new(), known_lost: HashSet::new(), keep_is_bindings: false, borrowing: false, field_object: false,
             source: Rc::from(""), module: String::new(), current_return_type: None, oversized_literals: HashMap::new(), loop_depth: 0,
             externs: HashMap::new(), leaving: HashSet::new(), handles: HashSet::new(), handle_bases: HashMap::new(), method_target: None, method_target_used: Cell::new(false), operator_method: None, imported_modules: Vec::new(), module_names: HashMap::new(), plain_names: HashMap::new(), ambiguous: HashMap::new(), aliases: HashMap::new(), imported_items: Vec::new(),
@@ -838,6 +862,11 @@ impl Sema {
             self.used_unknown.set(true);
         }
         if self.moved.contains(name) {
+            if let (Some(why), Some(at)) = (self.gone.get(name), self.moved_at.get(name)) {
+                diagnostic::throw(
+                    format!("'{}' is gone, {} on line {}", name, why, at.line + 1),
+                    Some(span.clone()), &self.source);
+            }
             SemanticError::UseAfterMove { var: name.to_string(), span: span.clone(), moved_at: self.moved_at.get(name).cloned() }.throw(&self.source);
         }
         // A local variable with the same name doesn't only borrow its value
@@ -1133,11 +1162,13 @@ impl Sema {
                     variant: present.to_string(),
                     payload: Some(Box::new(Pattern::name(&binding, span.clone()))),
                 },
+                guard: None,
                 block: Block::of_value(present_value),
                 span: span.clone(),
             },
             MatchArm {
                 pattern: Pattern::EnumVariant { enum_name, variant: missing.to_string(), payload: None },
+                guard: None,
                 // `?? return x`, `?? break` and `?? continue` leave, like an arm `None => break`
                 block: match default.kind {
                     ExprKind::Leave(stmt) => Block { stmts: vec![*stmt], value: None },
@@ -1283,6 +1314,85 @@ impl Sema {
         self.check_expr(expr)
     }
 
+    /// The places a reference given by `expr` points into, like `u` for
+    /// `u.get()`, `p.name` for `&p.name`, or `v` for `v.last()`: a call's
+    /// reference points into its receiver or the references it was given.
+    /// One into a reference variable points where that one does. Empty for
+    /// what only points outside the function, like a `&` parameter.
+    fn ref_targets(&self, expr: &Expr) -> Vec<String> {
+        let mut targets = Vec::new();
+        self.collect_ref_targets(expr, &mut targets);
+        targets
+    }
+
+    /// [`Sema::ref_targets`], adding them to `targets`.
+    fn collect_ref_targets(&self, expr: &Expr, targets: &mut Vec<String>) {
+        if let Some(path) = place_path(expr) {
+            let root = path_root(&path);
+            match self.ref_sources.get(root) {
+                Some(sources) => targets.extend(sources.iter().map(|source| format!("{}{}", source, &path[root.len()..]))),
+                // A match binding is a part of the matched place, it goes with it
+                None if self.binding_places.contains_key(root) => targets.push(format!("{}.{}", self.binding_places[root], path)),
+                None if self.binding_roots.contains_key(root) => targets.push(format!("{}.{}", self.binding_roots[root], path)),
+                // A parameter or capture only lent to the function
+                None if self.scope.get(root).is_some_and(|(ty, _)| matches!(ty, Type::Ref(_) | Type::Slice(_)))
+                    || self.borrowed.contains(root) => {}
+                None => targets.push(path),
+            }
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Ref(inner) | ExprKind::Deref(inner) | ExprKind::Kept(inner) => self.collect_ref_targets(inner, targets),
+            ExprKind::Index { object, .. } => self.collect_ref_targets(object, targets),
+            ExprKind::FunctionCall { receiver, params, .. } => {
+                if let Some(receiver) = receiver {
+                    self.collect_ref_targets(receiver, targets);
+                }
+                for param in params.iter().filter(|param| self.holds_ref(&param.ty)) {
+                    self.collect_ref_targets(param, targets);
+                }
+            }
+            ExprKind::Ternary { then_value, else_value, .. } => {
+                self.collect_ref_targets(then_value, targets);
+                self.collect_ref_targets(else_value, targets);
+            }
+            _ => {}
+        }
+    }
+
+    /// Goes back to `prev`, the reference variables known before a block, as
+    /// it ends. One that got another reference in the block may point into
+    /// what either gives.
+    fn restore_ref_sources(&mut self, prev: HashMap<String, Vec<String>>) {
+        let inner = std::mem::replace(&mut self.ref_sources, prev);
+        for (name, sources) in inner {
+            if let Some(outer) = self.ref_sources.get_mut(&name) {
+                for source in sources {
+                    if !outer.contains(&source) {
+                        outer.push(source);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Makes the reference variables pointing into `place`, or into a part of
+    /// it, gone, since `place` was moved or got a new value, called `what`
+    /// like "was moved", at `span`. See [`Sema::ref_sources`].
+    fn refs_gone(&mut self, place: &str, what: &str, span: &Span) {
+        let overlaps = |source: &String| source == place || source.starts_with(&format!("{}.", place))
+            || place.starts_with(&format!("{}.", source));
+        let gone: Vec<(String, String)> = self.ref_sources.iter()
+            .filter(|(name, _)| !self.moved.contains(*name))
+            .filter_map(|(name, sources)| sources.iter().find(|source| overlaps(source)).map(|source| (name.clone(), source.clone())))
+            .collect();
+        for (name, source) in gone {
+            self.moved.insert(name.clone());
+            self.moved_at.insert(name.clone(), span.clone());
+            self.gone.insert(name, format!("it points into '{}', which {}", source, what));
+        }
+    }
+
     /// Moves the value out of the variable `name`, which can't be used
     /// afterwards. A match binding moves out of the variable it binds into.
     ///
@@ -1295,6 +1405,7 @@ impl Sema {
             SemanticError::CannotMoveBorrowed { what: name.to_string(), span: span.clone() }.throw(&self.source);
         }
         self.moved.insert(name.to_string());
+        self.refs_gone(name, "was moved", span);
         if let Some(root) = self.binding_roots.get(name).cloned() {
             self.move_variable(&root, span);
         }
@@ -1322,6 +1433,7 @@ impl Sema {
         // again before the function ends, see `check_given_back`
         if !what.contains("[..]") && self.lent_mutably(root) {
             self.moved.insert(what.to_string());
+            self.refs_gone(what, "was moved", span);
             return;
         }
         let through_reference = self.scope.get(root).is_some_and(|(ty, _)| matches!(ty, Type::Ref(_) | Type::Slice(_)));
@@ -1340,6 +1452,7 @@ impl Sema {
             return;
         }
         self.moved.insert(what.to_string());
+        self.refs_gone(what, "was moved", span);
         if let Some(owner) = self.binding_roots.get(&root).cloned() {
             self.move_variable(&owner, span);
         }
@@ -1375,7 +1488,12 @@ impl Sema {
         if through_reference || self.borrowed.contains(root) {
             // Through a `mut &` the matched value may be changed, through a `&` not
             let mutable = self.scope.get(root).is_some_and(|(_, mutable)| *mutable);
-            Owner::Borrowed { mutable }
+            // Matching a binding, like `lhs.kind` in an arm with `lhs`, matches a part of its place
+            let place = place_path(scrutinee).map(|path| match self.binding_places.get(path_root(&path)) {
+                Some(source) => format!("{}{}", source, &path[path_root(&path).len()..]),
+                None => path,
+            });
+            Owner::Borrowed { mutable, place }
         } else {
             Owner::Variable(root.to_string())
         }
@@ -1388,12 +1506,18 @@ impl Sema {
         self.forget_known_root(name);
         self.moved.remove(name);
         self.borrowed.remove(name);
+        self.binding_places.remove(name);
+        self.gone.remove(name);
+        self.ref_sources.remove(name);
         self.binding_roots.remove(name);
         match self.pattern_owner.clone() {
             Owner::Temporary => {}
             Owner::Variable(root) => { self.binding_roots.insert(name.to_string(), root); }
-            Owner::Borrowed { mutable } => {
+            Owner::Borrowed { mutable, place } => {
                 self.borrowed.insert(name.to_string());
+                if let (true, Some(place)) = (mutable, place) {
+                    self.binding_places.insert(name.to_string(), place);
+                }
                 // A binding of a value behind a `mut &` may change it, like its fields could
                 if let (true, Some(binding)) = (mutable, self.scope.get_mut(name)) {
                     binding.1 = true;
@@ -1647,7 +1771,7 @@ impl Sema {
             let matches_known = known.as_ref().is_some_and(|(path, variant)|
                 self.known.get(path) == Some(variant) && self.covers_known_variant(&value_ty, variant, pattern));
             if !matches_known {
-                let arm = MatchArm { pattern: pattern.clone(), block: Block { stmts: Vec::new(), value: None }, span: span.clone() };
+                let arm = MatchArm { pattern: pattern.clone(), guard: None, block: Block { stmts: Vec::new(), value: None }, span: span.clone() };
                 let missing = self.missing_cases(&value_ty, &[arm]);
                 let unmatched = if missing.is_empty() { "every value".to_string() } else { missing.join(", ") };
                 diagnostic::throw(
@@ -1689,6 +1813,8 @@ impl Sema {
             self.moved.retain(|path| path_root(path) != name);
             self.moved.extend(binding.moved);
             if binding.borrowed { self.borrowed.insert(name.clone()); } else { self.borrowed.remove(&name); }
+            // The place of the binding it hid isn't kept, that one can't be moved by overwriting
+            self.binding_places.remove(&name);
             match binding.root {
                 Some(root) => { self.binding_roots.insert(name, root); }
                 None => { self.binding_roots.remove(&name); }
@@ -2197,7 +2323,7 @@ impl Sema {
     fn recover<T>(&mut self, check: impl FnOnce(&mut Self) -> T) -> Option<T> {
         let snapshot = Snapshot {
             scope: self.scope.clone(), is_bindings: self.is_bindings.len(), known: self.known.clone(), method_target: self.method_target.clone(), moved: self.moved.clone(), borrowed: self.borrowed.clone(),
-            binding_roots: self.binding_roots.clone(), pattern_owner: self.pattern_owner.clone(),
+            binding_places: self.binding_places.clone(), overwritten: self.overwritten.clone(), gone: self.gone.clone(), ref_sources: self.ref_sources.clone(), binding_roots: self.binding_roots.clone(), pattern_owner: self.pattern_owner.clone(),
             borrowing: self.borrowing, field_object: self.field_object, expected_type: self.expected_type.clone(),
             current_return_type: self.current_return_type.clone(), loop_depth: self.loop_depth,
             current_class: self.current_class.clone(), current_trait: self.current_trait.clone(),
@@ -2230,6 +2356,10 @@ impl Sema {
         self.method_target_used.set(false);
         self.moved = snapshot.moved;
         self.borrowed = snapshot.borrowed;
+        self.binding_places = snapshot.binding_places;
+        self.overwritten = snapshot.overwritten;
+        self.gone = snapshot.gone;
+        self.ref_sources = snapshot.ref_sources;
         self.binding_roots = snapshot.binding_roots;
         self.pattern_owner = snapshot.pattern_owner;
         self.borrowing = snapshot.borrowing;
@@ -4204,6 +4334,15 @@ impl Sema {
                 // global the function only borrows
                 self.moved.remove(name.as_str());
                 self.borrowed.remove(name.as_str());
+                self.binding_places.remove(name.as_str());
+                self.gone.remove(name.as_str());
+                // A reference is gone with what it points into, see `refs_gone`
+                if matches!(ty, Type::Ref(_) | Type::Slice(_)) {
+                    let sources = self.ref_targets(value);
+                    self.ref_sources.insert(name.clone(), sources);
+                } else {
+                    self.ref_sources.remove(name.as_str());
+                }
                 *typedef = Some(ty.clone());
                 ty
             }
@@ -4219,6 +4358,9 @@ impl Sema {
                         self.forget_known_root(name);
                         self.moved.remove(name.as_str());
                         self.borrowed.remove(name.as_str());
+                        self.binding_places.remove(name.as_str());
+                        self.gone.remove(name.as_str());
+                        self.ref_sources.remove(name.as_str());
                     }
                 }
                 Type::Void
@@ -4243,7 +4385,8 @@ impl Sema {
                 self.loop_depth -= 1;
                 self.drop_is_bindings(is_mark);
                 // The body can run several times, a value moved in one round would be gone in the next
-                if let Some(var) = self.moved.iter().find(|var| !moved_before.contains(*var)) {
+                // A variable that's gone with what it points into isn't moved, it only can't be used afterwards
+                if let Some(var) = self.moved.iter().find(|var| !moved_before.contains(*var) && !self.gone.contains_key(*var)) {
                     SemanticError::MoveInLoop { var: var.clone(), span: stmt_span.clone() }.throw(&self.source);
                 }
                 // A place known before the loop that the body relies on and changes would
@@ -4310,6 +4453,8 @@ impl Sema {
         let prev_scope = self.scope.clone();
         // A variable in the block can hide a global, which is only borrowed again afterwards
         let prev_borrowed = self.borrowed.clone();
+        let prev_places = self.binding_places.clone();
+        let prev_sources = self.ref_sources.clone();
         let prev_known = self.known.clone();
         for stmt in body.iter_mut() {
             self.check_stmt(stmt);
@@ -4317,7 +4462,27 @@ impl Sema {
         self.moved.retain(|path| prev_scope.contains_key(path_root(path)));
         self.scope = prev_scope;
         self.borrowed = prev_borrowed;
+        self.binding_places = prev_places;
+        self.restore_ref_sources(prev_sources);
         self.keep_known_of(&prev_known);
+    }
+
+    /// Checks `guard`, the condition of a match arm like `x > 0` in
+    /// `Some(x) && x > 0 => ...`, with the arm's bindings in scope.
+    ///
+    /// # Panics
+    ///
+    /// Panics if it isn't a `bool`, or it moves something: when it's false
+    /// the next arm is tried, which still needs every value.
+    fn check_guard(&mut self, guard: &mut Expr) {
+        let moved_before = self.moved.clone();
+        self.keep_is_bindings = true;
+        self.check_condition(guard, "match guard");
+        if let Some(moved) = self.moved.iter().find(|path| !moved_before.contains(*path) && !self.gone.contains_key(*path)) {
+            diagnostic::throw(
+                format!("a match guard only looks at values, it can't move '{}', the next arm may still need it", moved),
+                Some(guard.span.clone()), &self.source);
+        }
     }
 
     /// Checks the arms of a match on a value of type `scrutinee_ty`.
@@ -4348,6 +4513,8 @@ impl Sema {
         for arm in arms.iter_mut() {
             let prev_scope = self.scope.clone();
             let prev_borrowed = self.borrowed.clone();
+            let prev_places = self.binding_places.clone();
+            let prev_sources = self.ref_sources.clone();
             let prev_roots = self.binding_roots.clone();
             self.moved = moved_before.clone();
             self.known = known_before.clone();
@@ -4356,8 +4523,14 @@ impl Sema {
             if let Some((path, variant)) = known_place(scrutinee, &arm.pattern) {
                 self.known.insert(path, variant);
             }
+            // Names an `is` in the guard binds exist in the arm, like in an `if`
+            let is_mark = self.is_bindings.len();
+            if let Some(guard) = &mut arm.guard {
+                self.check_guard(guard);
+            }
             let value_ty = result.is_some().then_some(&mut result_ty);
             self.check_value_block(&mut arm.block, value_ty, "arm", &arm.span);
+            self.drop_is_bindings(is_mark);
             // Variables declared in the arm are gone afterwards, and an arm leaving the function never gets there,
             // so what it made unknown, like with `?? return check(expr)`, stays known
             if !self.block_returns(&arm.block) {
@@ -4366,6 +4539,8 @@ impl Sema {
             }
             self.scope = prev_scope;
             self.borrowed = prev_borrowed;
+            self.binding_places = prev_places;
+            self.restore_ref_sources(prev_sources);
             self.binding_roots = prev_roots;
         }
         self.moved = moved_after;
@@ -4475,7 +4650,7 @@ impl Sema {
                 // out, so a function whose arms all return still needs a `return` after the match for those
                 if !self.covers_every_case(&scrutinee_ty, arms) {
                     let span = arms.last().map(|arm| arm.span.clone()).unwrap_or_else(|| expr.span.clone());
-                    arms.push(MatchArm { pattern: Pattern::Wildcard, block: Block { stmts: Vec::new(), value: None }, span });
+                    arms.push(MatchArm { pattern: Pattern::Wildcard, guard: None, block: Block { stmts: Vec::new(), value: None }, span });
                 }
             }
             ExprKind::If { condition, then_block, else_block } => {
@@ -4603,11 +4778,15 @@ impl Sema {
     fn check_branch(&mut self, block: &mut Block, result: Option<&mut Option<Type>>, span: &Span) {
         let prev_scope = self.scope.clone();
         let prev_borrowed = self.borrowed.clone();
+        let prev_places = self.binding_places.clone();
+        let prev_sources = self.ref_sources.clone();
         let prev_known = self.known.clone();
         self.check_value_block(block, result, "branch", span);
         self.moved.retain(|path| prev_scope.contains_key(path_root(path)));
         self.scope = prev_scope;
         self.borrowed = prev_borrowed;
+        self.binding_places = prev_places;
+        self.restore_ref_sources(prev_sources);
         self.keep_known_of(&prev_known);
     }
 
@@ -4743,6 +4922,8 @@ impl Sema {
                         // The rest of a Vector only looks at its items, it can't own them
                         if len.is_none() {
                             self.borrowed.insert(name.clone());
+                            // It isn't part of the vector's place, a view of its own
+                            self.binding_places.remove(name);
                         }
                     }
                 }
@@ -4766,7 +4947,7 @@ impl Sema {
                 };
                 // The binding is the matched value itself, it can only change if that may
                 match self.pattern_owner.clone() {
-                    Owner::Borrowed { mutable: false } => diagnostic::throw(
+                    Owner::Borrowed { mutable: false, .. } => diagnostic::throw(
                         format!("'{}' can't be `mut`, the matched value is only borrowed", name),
                         Some(span.clone()), &self.source),
                     Owner::Variable(root) if !self.scope.get(&root).is_some_and(|(_, mutable)| *mutable) => diagnostic::throw(
@@ -4913,8 +5094,9 @@ impl Sema {
 
     /// Whether `arms` match every value of type `scrutinee_ty`: one of them
     /// matches anything, or they name every variant of an enum or both bools.
+    /// An arm with a guard covers nothing, the guard may be false.
     fn covers_every_case(&self, scrutinee_ty: &Type, arms: &[MatchArm]) -> bool {
-        let patterns: Vec<&Pattern> = arms.iter().map(|arm| &arm.pattern).collect();
+        let patterns: Vec<&Pattern> = arms.iter().filter(|arm| arm.guard.is_none()).map(|arm| &arm.pattern).collect();
         self.patterns_cover(scrutinee_ty, &patterns)
     }
 
@@ -4922,6 +5104,8 @@ impl Sema {
     /// written in code, like `Kind::C`, or `Kind::A(..)` if only some of its
     /// payloads are. Empty if all are, or if the type has too many cases to name.
     fn missing_cases(&self, scrutinee_ty: &Type, arms: &[MatchArm]) -> Vec<String> {
+        // An arm with a guard handles nothing for sure, the guard may be false
+        let arms: Vec<&MatchArm> = arms.iter().filter(|arm| arm.guard.is_none()).collect();
         let rows: Vec<Vec<Option<&Pattern>>> = arms.iter().map(|arm| vec![Some(&arm.pattern)]).collect();
         match scrutinee_ty {
             Type::Enum(name) => {
@@ -5089,6 +5273,10 @@ impl Sema {
     }
 
     fn check_expr_inner(&mut self, expr: &mut Expr) -> Type {
+        // Made from a checked binding, see `overwritten`
+        if matches!(&expr.kind, ExprKind::FunctionCall { mangled: Some(mangled), .. } if mangled == TAKE) {
+            return expr.ty.clone();
+        }
         // `a + b` on objects is a call of their `add`, checked like one
         if self.object_operator(expr) {
             return self.check_expr_inner(expr);
@@ -5102,7 +5290,10 @@ impl Sema {
         // A function's name used as a value, like `double` in `nums.map(double)`
         self.function_as_value(expr, expected.as_ref());
         if matches!(expr.kind, ExprKind::Lambda { .. }) {
+            // Its body runs later, when the old value of an overwritten place is gone
+            let prev_overwritten = self.overwritten.take();
             let ty = self.check_lambda(expr, expected.as_ref());
+            self.overwritten = prev_overwritten;
             expr.ty = ty.clone();
             return ty;
         }
@@ -5285,6 +5476,42 @@ impl Sema {
             return ty;
         }
 
+        // `u.take()` of a `Unique` moves `u` and gives the value it holds
+        let take_receiver = match &expr.kind {
+            ExprKind::FunctionCall { name, receiver: Some(receiver), params, type_args, .. }
+                if name == "take" && params.is_empty() && type_args.is_empty() => Some((**receiver).clone()),
+            _ => None,
+        };
+        // Looked at as a value, a receiver would already be the value in the `Unique`
+        let held = take_receiver.and_then(|mut probe| {
+            let (moved, known) = (self.moved.clone(), self.known.clone());
+            let ty = self.check_borrowed(&mut probe, None);
+            self.moved = moved;
+            self.known = known;
+            match without_refs(&ty) {
+                Type::Unique(inner) => Some((**inner).clone()),
+                _ => None,
+            }
+        });
+        // A `take()` of the held value's own type is called through the `Unique` instead
+        let unique_take = held.is_some_and(|inner| !inner.owner_name().is_some_and(|owner| {
+            let method = self.find_method(&owner, "take", &span);
+            self.functions.contains_key(&method) || self.generic_functions.contains_key(&method)
+        }));
+        if unique_take {
+            let ExprKind::FunctionCall { receiver: Some(receiver), mangled, .. } = &mut expr.kind else { unreachable!() };
+            // Checked as a value, not as a receiver: it's moved like an argument
+            let ty = match self.check_expr(receiver) {
+                Type::Unique(inner) => *inner,
+                other => diagnostic::throw(
+                    format!("'take' needs the 'Unique' itself to free it, this is a '{}' only lent here, take it out of the owner", other),
+                    Some(receiver.span.clone()), &self.source),
+            };
+            *mangled = Some(UNIQUE_TAKE.to_string());
+            expr.ty = ty.clone();
+            return ty;
+        }
+
         // `a.get()` of a `Shared` or `Unique` refers to the value it holds
         let heap_get = match &expr.kind {
             ExprKind::FunctionCall { name, receiver: Some(receiver), params, type_args, .. }
@@ -5323,6 +5550,31 @@ impl Sema {
                     return Type::UINT64;
                 }
             }
+        }
+
+        // A borrowed binding of a match on the place the assignment around it overwrites, like `lhs`
+        // in `expr.kind = Call(lhs)` in an arm of `match expr.kind`, moves out of the old value
+        let taken = match &expr.kind {
+            ExprKind::Identifier(name) if !borrowing && self.overwritten.is_some()
+                && self.borrowed.contains(name) && self.binding_places.get(name) == self.overwritten.as_ref()
+                && self.scope.get(name).is_some_and(|(ty, _)| self.moves(ty)) => Some(name.clone()),
+            _ => None,
+        };
+        if let Some(name) = taken {
+            let ty = self.use_variable(&name, &span);
+            self.moved.insert(name.clone());
+            self.moved_at.insert(name, span.clone());
+            let mut binding = std::mem::replace(expr, Expr::new(ExprKind::Boolean(false), span.clone()));
+            binding.ty = ty.clone();
+            *expr = Expr::new(ExprKind::FunctionCall {
+                name: "take".to_string(),
+                type_args: vec![],
+                params: vec![],
+                receiver: Some(Box::new(binding)),
+                mangled: Some(TAKE.to_string()),
+            }, span);
+            expr.ty = ty.clone();
+            return ty;
         }
 
         // An operator on strings, which becomes a call of a `String` method once its sides are checked
@@ -5548,7 +5800,20 @@ impl Sema {
                     (ExprKind::Identifier(name), Type::Ref(inner)) if name != "self" && self.lent_mutably(name) => Some((**inner).clone()),
                     _ => None,
                 };
+                // The old value of the place is gone after this, so bindings of a match on it
+                // may move out of it, like `lhs` in `expr.kind = Call(lhs)`. Unless the right side
+                // can leave halfway, then the place is still used with a part missing
+                let target = place_path(lhs).filter(|_| through.is_none() && !may_leave(rhs));
+                let prev_overwritten = std::mem::replace(&mut self.overwritten, target.clone());
                 self.check_expr_expecting(rhs, through.as_ref().unwrap_or(&lhs_ty));
+                self.overwritten = prev_overwritten;
+                if let Some(target) = target.filter(|_| takes(rhs)) {
+                    if let Some(place) = overlapping_place(rhs, &target) {
+                        diagnostic::throw(
+                            format!("can't use '{}' here, a binding was moved out of '{}' in this assignment", place_name(place), target),
+                            Some(place.span.clone()), &self.source);
+                    }
+                }
                 let lhs_ty = match through {
                     Some(inner) if rhs.ty != lhs_ty => {
                         // The whole value is new, fields moved out of it have values again
@@ -5573,6 +5838,31 @@ impl Sema {
                 }
                 if let ExprKind::Identifier(name) = &lhs.kind {
                     self.moved.remove(name);
+                    self.gone.remove(name);
+                }
+                // Bindings of a match on the old value are gone with it, like `rhs` after `expr.kind = Call(lhs)`
+                if let Some(target) = place_path(lhs) {
+                    let inside = |place: &String| *place == target || place.starts_with(&format!("{}.", target));
+                    let gone: Vec<String> = self.binding_places.iter()
+                        .filter(|(name, place)| inside(place) && self.borrowed.contains(*name) && !self.moved.contains(*name))
+                        .map(|(name, _)| name.clone())
+                        .collect();
+                    for name in gone {
+                        self.moved.insert(name.clone());
+                        self.moved_at.insert(name.clone(), span.clone());
+                        self.gone.insert(name, format!("it was part of '{}', which got a new value", target));
+                    }
+                    // So are references into the old value, if it owned memory that's freed now
+                    if self.moves(&lhs_ty) || self.has_shared(&lhs_ty, 0) {
+                        self.refs_gone(&target, "got a new value", &span);
+                    }
+                }
+                // A reference variable points somewhere else now
+                if let ExprKind::Identifier(name) = &lhs.kind {
+                    if matches!(lhs_ty, Type::Ref(_) | Type::Slice(_)) {
+                        let sources = self.ref_targets(rhs);
+                        self.ref_sources.insert(name.clone(), sources);
+                    }
                 }
 
                 // Only a statement, `x = 5` gives nothing that could be used
@@ -7006,6 +7296,8 @@ impl Sema {
         let prev_moved = self.moved.clone();
         let prev_borrowed = std::mem::replace(&mut self.borrowed, outer.keys().cloned().collect());
         let prev_roots = std::mem::take(&mut self.binding_roots);
+        let prev_sources = std::mem::take(&mut self.ref_sources);
+        let prev_places = std::mem::take(&mut self.binding_places);
         let prev_loops = std::mem::take(&mut self.loop_depth);
         // `Unknown` until the first `return` or the value says it
         let prev_return = std::mem::replace(&mut self.current_return_type, Some(expected_ret.unwrap_or(Type::Unknown)));
@@ -7067,6 +7359,8 @@ impl Sema {
         self.moved = prev_moved;
         self.borrowed = prev_borrowed;
         self.binding_roots = prev_roots;
+        self.ref_sources = prev_sources;
+        self.binding_places = prev_places;
         self.loop_depth = prev_loops;
         self.current_return_type = prev_return;
         self.in_lambda = prev_in_lambda;
@@ -7403,6 +7697,8 @@ impl Sema {
                 borrowed.insert("self".to_string());
                 let prev_borrowed = std::mem::replace(&mut self.borrowed, borrowed);
                 let prev_roots = std::mem::take(&mut self.binding_roots);
+                let prev_sources = std::mem::take(&mut self.ref_sources);
+                let prev_places = std::mem::take(&mut self.binding_places);
                 if let Some(cls) = self.current_class.clone() {
                     // A constructor builds its object, so it may change it. Methods
                     // declare `self` as a parameter, which replaces this one. Static
@@ -7500,6 +7796,8 @@ impl Sema {
                 self.borrowed.extend(used.iter().cloned());
                 self.used_globals.get_mut().extend(used);
                 self.binding_roots = prev_roots;
+                self.ref_sources = prev_sources;
+                self.binding_places = prev_places;
                 self.current_return_type = None;
 
                 ret
@@ -7833,6 +8131,16 @@ pub const CLONE: &str = "builtin.clone";
 /// user, so the last use of a variable can leave it out, see [`crate::liveness`].
 pub const COPY: &str = "builtin.copy";
 
+/// The built-in move sema puts around a match binding moved out of the place
+/// the assignment around it overwrites, like `lhs` in `expr.kind = Call(lhs)`
+/// in an arm of `match expr.kind`. Codegen gives its value and zeroes its slot,
+/// so freeing the old value of the place doesn't free it too.
+pub const TAKE: &str = "builtin.take";
+
+/// The mangled name of the built-in `u.take()` of a `Unique<T>`, which moves
+/// `u`, frees its box and gives the `T` that was in it.
+pub const UNIQUE_TAKE: &str = "builtin.unique_take";
+
 /// The mangled name of the built-in `s.len()` of a slice `&[T]`.
 pub const SLICE_LEN: &str = "builtin.slice_len";
 
@@ -7940,6 +8248,67 @@ fn place_path(expr: &Expr) -> Option<String> {
         ExprKind::FunctionCall { mangled: Some(mangled), receiver: Some(receiver), .. } if mangled == GET => place_path(receiver),
         _ => None,
     }
+}
+
+/// Whether evaluating `expr` can leave halfway, with `return`, `break` or
+/// `continue` like in `x ?? return`. A block with statements might, the
+/// body of a lambda doesn't leave the expression.
+fn may_leave(expr: &Expr) -> bool {
+    let block = |block: &Block| !block.stmts.is_empty() || block.value.as_deref().is_some_and(may_leave);
+    match &expr.kind {
+        ExprKind::Leave(_) => true,
+        ExprKind::Lambda { .. } => false,
+        ExprKind::If { condition, then_block, else_block } =>
+            may_leave(condition) || block(then_block) || else_block.as_ref().is_some_and(block),
+        ExprKind::Match { scrutinee, arms } => may_leave(scrutinee)
+            || arms.iter().any(|arm| arm.guard.as_deref().is_some_and(may_leave) || block(&arm.block)),
+        _ => {
+            let mut found = false;
+            crate::liveness::for_each_child(expr, &mut |child| found |= may_leave(child));
+            found
+        }
+    }
+}
+
+/// Whether `expr` has a [`TAKE`] in it, not counting the bodies of lambdas.
+fn takes(expr: &Expr) -> bool {
+    if matches!(&expr.kind, ExprKind::FunctionCall { mangled: Some(mangled), .. } if mangled == TAKE) {
+        return true;
+    }
+    let block = |block: &Block| block.value.as_deref().is_some_and(takes);
+    let mut found = match &expr.kind {
+        ExprKind::If { then_block, else_block, .. } => block(then_block) || else_block.as_ref().is_some_and(block),
+        ExprKind::Match { arms, .. } => arms.iter().any(|arm| block(&arm.block)),
+        _ => false,
+    };
+    crate::liveness::for_each_child(expr, &mut |child| found |= takes(child));
+    found
+}
+
+/// The first place in `expr` that overlaps `target`, like `expr` or
+/// `expr.kind.span` for `expr.kind`, apart from the bindings [`TAKE`] moves.
+/// After one moved out of `target` it's not all there anymore.
+fn overlapping_place<'a>(expr: &'a Expr, target: &str) -> Option<&'a Expr> {
+    if matches!(&expr.kind, ExprKind::FunctionCall { mangled: Some(mangled), .. } if mangled == TAKE) {
+        return None;
+    }
+    if let Some(path) = place_path(expr) {
+        let overlaps = path == target || path.starts_with(&format!("{}.", target)) || target.starts_with(&format!("{}.", path));
+        return overlaps.then_some(expr);
+    }
+    let block = |block: &'a Block| block.value.as_deref().and_then(|value| overlapping_place(value, target));
+    let mut found = match &expr.kind {
+        ExprKind::If { then_block, else_block, .. } => block(then_block).or_else(|| else_block.as_ref().and_then(block)),
+        ExprKind::Match { arms, .. } => arms.iter().find_map(|arm|
+            arm.guard.as_deref().and_then(|guard| overlapping_place(guard, target)).or_else(|| block(&arm.block))),
+        _ => None,
+    };
+    crate::liveness::for_each_child(expr, &mut |child| {
+        if found.is_none() {
+            found = overlapping_place(child, target);
+        }
+    });
+    found
 }
 
 /// The place `value` and the variant it's known to be where `pattern`

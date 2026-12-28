@@ -1692,6 +1692,9 @@ impl<'a> Walker<'a> {
                 .unwrap_or(arm.span.line);
             let arm_end = if self.index.files[file].line(arm.span.line).contains(&'{') { self.block_end(&arm.span).max(arm_end) } else { arm_end };
             self.pattern_of(scrutinee, &arm.pattern, &arm.span, arm_end);
+            if let Some(guard) = &arm.guard {
+                self.expr(guard);
+            }
             for stmt in &arm.block.stmts {
                 self.stmt(stmt);
             }

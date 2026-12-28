@@ -10,7 +10,7 @@ use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, Int
 
 use crate::codegen_ctx::{CodegenError, CodegenContext, function_symbol};
 use crate::runtime;
-use crate::sema::{CALL_VALUE, CLONE, COPY, GET, SLICE_LEN, compares_contents, without_refs};
+use crate::sema::{CALL_VALUE, CLONE, COPY, GET, SLICE_LEN, TAKE, UNIQUE_TAKE, compares_contents, without_refs};
 use crate::span::Span;
 use crate::statement::{Stmt, bind_is_patterns, codegen_if, codegen_is, codegen_match};
 use crate::sym::{OwnedSlot, Symbol};
@@ -198,6 +198,9 @@ impl std::fmt::Debug for Block {
 #[derive(Debug, Clone)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    /// The condition after the pattern, like `x > 0` in `Some(x) && x > 0 => ...`.
+    /// The arm only runs if it's true, else the next arm is tried.
+    pub guard: Option<Box<Expr>>,
     /// The arm's statements and value, a lone expression like in
     /// `Some(x) => x + 1` is a block with only a value.
     pub block: Block,
@@ -834,6 +837,22 @@ impl Expr {
                     let receiver = receiver.as_ref().expect("clone has a receiver");
                     let original = borrowed_value(ctx, receiver, &self.ty);
                     return Some(Box::new(ctx.deep_clone(original, &self.ty)));
+                }
+                // The binding's value moves out of the place it's part of, which is zeroed: zero owns
+                // nothing, so freeing the place's old value right after leaves the moved value alone
+                if mangled == TAKE {
+                    let binding = receiver.as_ref().expect("take has the binding as receiver");
+                    let slot = binding.codegen_place(ctx).expect("a taken binding is a place");
+                    return Some(Box::new(ctx.move_out(slot, &self.ty)));
+                }
+                // `u.take()` moves the value out of the `Unique` and frees its box
+                if mangled == UNIQUE_TAKE {
+                    let unique = receiver.as_ref().expect("take has the Unique as receiver");
+                    let ptr = unique.codegen(ctx).unwrap().into_pointer_value();
+                    let value = ctx.builder.build_load(self.ty.to_llvm(ctx), ptr, "unboxed").unwrap();
+                    let free = ctx.libc_function("free");
+                    ctx.builder.build_call(free, &[ptr.into()], "").unwrap();
+                    return Some(Box::new(value));
                 }
                 if mangled == CALL_VALUE {
                     let callee = receiver.as_ref().expect("a call of a function value has it as receiver");

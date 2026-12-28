@@ -29,6 +29,14 @@ pub enum BinaryOp {
     }
   }
 
+  pub func impl_func(&self) -> Option<String> {
+    match self {
+      BinaryOp::Add => "add"
+      BinaryOp::Sub => "subtract"
+      _ => None
+    }
+  }
+
   /// The type `lhs op rhs` gives, `None` if the operator doesn't work on these types
   pub func result_type(&self, lhs: Type, rhs: Type) -> Option<Type> {
     match self {
@@ -97,19 +105,25 @@ impl Print for UnaryOp {
 }
 
 pub enum Precedence {
+  Or,
+  And,
   Equality,
   Comparision,
   Sum,
   Product,
+  Conversion,
   Unary,
   Primary
 
   pub func next(&self) -> Precedence {
     match self {
+      Precedence::Or => Precedence::And,
+      Precedence::And => Precedence::Equality,
       Precedence::Equality => Precedence::Comparision,
       Precedence::Comparision => Precedence::Sum,
       Precedence::Sum => Precedence::Product,
-      Precedence::Product => Precedence::Unary,
+      Precedence::Product => Precedence::Conversion,
+      Precedence::Conversion => Precedence::Unary,
       Precedence::Unary => Precedence::Primary
       Precedence::Primary => panic("There is no lower precidence than 'Primary'")
     }
@@ -121,10 +135,13 @@ pub enum Precedence {
 
   func operations(&self) -> Option<Vector<TokenKind>> {
     match self {
+      Precedence::Or => [TokenKind::OrOr],
+      Precedence::And => [TokenKind::AndAnd],
       Precedence::Equality => [TokenKind::EqEq, TokenKind::NotEq],
       Precedence::Comparision => [TokenKind::Gt, TokenKind::GtEq, TokenKind::Lt, TokenKind::LtEq],
       Precedence::Sum => [TokenKind::Plus, TokenKind::Minus],
       Precedence::Product => [TokenKind::Multiply, TokenKind::Divide, TokenKind::Percent],
+      Precedence::Conversion => [TokenKind::As]
       Precedence::Unary => [TokenKind::Bang, TokenKind::Minus, TokenKind::BAnd],
       _ => None
     };

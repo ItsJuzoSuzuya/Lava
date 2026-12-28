@@ -156,8 +156,10 @@ impl ModuleGraph {
             None => graph.load(path),
         }
 
-        // The main file comes last, after its imports. Its names stay as they are
-        if let Some(last) = graph.modules.last_mut().filter(|m| m.std_name().is_none() && m.name != "prelude") {
+        // The main file comes last, after its imports. Its names stay as they are. Any
+        // file named `prelude.lv` can be it, only the built-in prelude, the first module, can't
+        let prelude_path = graph.modules[0].path.clone();
+        if let Some(last) = graph.modules.last_mut().filter(|m| m.std_name().is_none() && m.path != prelude_path) {
             last.root = true;
         }
 
@@ -167,7 +169,17 @@ impl ModuleGraph {
             .filter(|m| m.root)
             .flat_map(|m| top_level_names(&m.source))
             .collect();
-        graph.modules[0].source = rename_shadowed(&graph.modules[0].source, &own_names);
+        let shadowed: Vec<String> = top_level_names(&graph.modules[0].source).into_iter()
+            .filter(|name| own_names.contains(name))
+            .collect();
+        graph.modules[0].source = rename_names(&graph.modules[0].source, &shadowed);
+        // The standard library means the prelude's, like `Add` in `impl Add<..> for Vector<T>`,
+        // it doesn't see the main file. Except for its own names, which it declares itself
+        for module in graph.modules.iter_mut().filter(|m| m.std_name().is_some()) {
+            let own = top_level_names(&module.source);
+            let names: Vec<String> = shadowed.iter().filter(|name| !own.contains(name)).cloned().collect();
+            module.source = rename_names(&module.source, &names);
+        }
         graph
     }
 
@@ -321,17 +333,16 @@ pub fn top_level_names(source: &str) -> Vec<String> {
     names
 }
 
-/// `prelude` with every name it declares at the top level that's also in
-/// `own_names` renamed to `prelude_<name>`, so a program's own declaration
-/// can replace the prelude's without the two clashing.
-fn rename_shadowed(prelude: &str, own_names: &[String]) -> String {
-    let shadowed: Vec<String> = top_level_names(prelude).into_iter().filter(|n| own_names.contains(n)).collect();
+/// `source` with every name in `shadowed` renamed to `prelude_<name>`. For
+/// the prelude's names the main file declares too, so its declaration can
+/// replace the prelude's without the two clashing, see [`ModuleGraph::with_overlay`].
+fn rename_names(source: &str, shadowed: &[String]) -> String {
     if shadowed.is_empty() {
-        return prelude.to_string();
+        return source.to_string();
     }
 
     let mut renames: Vec<Span> = Vec::new();
-    let mut lexer = Lexer::new(prelude.to_string());
+    let mut lexer = Lexer::new(source.to_string());
     while let Ok((token, span)) = lexer.get_next_token() {
         match token {
             Token::EOF => break,
@@ -340,7 +351,7 @@ fn rename_shadowed(prelude: &str, own_names: &[String]) -> String {
         }
     }
 
-    let mut lines: Vec<Vec<char>> = prelude.lines().map(|l| l.chars().collect()).collect();
+    let mut lines: Vec<Vec<char>> = source.lines().map(|l| l.chars().collect()).collect();
     for span in renames.iter().rev() {
         lines[span.line].splice(span.col..span.col, "prelude_".chars());
     }

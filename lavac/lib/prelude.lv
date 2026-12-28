@@ -5,6 +5,12 @@
 // It's built into the compiler. A program's own declaration with the same
 // name replaces the one from here.
 
+// --- Traits ---
+
+pub trait Add {
+  pub func add(&self, other: &Self) -> Self;
+}
+
 // --- String ---
 
 /// Text, as its bytes. A string literal like `"hi"` makes a new `String`.
@@ -117,6 +123,12 @@ pub class String {
 
     let c = self.bytes[0] as int32;
     return c >= 65 && c <= 90;
+  }
+}
+
+impl Add for String {
+  pub func add(&self, other: &String) -> String {
+    return self.concat(other);
   }
 }
 

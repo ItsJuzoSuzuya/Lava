@@ -101,7 +101,7 @@ pub extern type Module: LLVMModuleRef {
   /// Is `None` if the provided function name isn't registered in this module
   pub func get_function(&self, name: &String) -> Option<(Function, FunctionType)> {
     let function = LLVMGetNamedFunction(self, name) ?? return None;
-    return (function, LLVMGlobalGetValueType(function));
+    return (function, function.get_type());
   }
 
   /// Writes this module's LLVM IR as text into `path`, like `main.ll`. For reading
@@ -183,13 +183,6 @@ pub extern type Builder: LLVMBuilderRef {
   /// The block the next instructions go into
   pub func get_insert_block(&self) -> BasicBlock {
     return LLVMGetInsertBlock(self);
-  }
-
-  /// The kind of `fn_type`'s return type, an `LLVMTypeKind` like `0` for `void`.
-  /// Not the type itself
-  pub func get_return_type(&self, fn_type: FunctionType) -> int32 {
-    let r_ty = LLVMGetReturnType(fn_type);
-    return LLVMGetTypeKind(r_ty);
   }
 
   /// Jumps to `then_bb` if the `i1` `condition` is true, else to `else_bb`. Ends the block

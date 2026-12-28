@@ -132,6 +132,9 @@ impl Vars {
             ExprKind::Match { scrutinee, arms } => {
                 self.in_expr(scrutinee, vars);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.in_expr(guard, vars);
+                    }
                     self.in_block(&arm.block, vars);
                 }
             }
@@ -283,6 +286,10 @@ impl Resolver<'_> {
                 });
                 self.mark_temporaries(scrutinee, holds(scrutinee) && (kept || !looked_at));
                 for arm in arms {
+                    // Like an `if` condition, only looked at
+                    if let Some(guard) = &arm.guard {
+                        self.mark_temporaries(guard, false);
+                    }
                     if let Some(value) = &arm.block.value {
                         self.mark_temporaries(value, holds(value) && kept);
                     }
@@ -417,6 +424,9 @@ impl Resolver<'_> {
                 for arm in arms {
                     self.scoped(|this| {
                         this.bindings(&arm.pattern, scrutinee);
+                        if let Some(guard) = &arm.guard {
+                            this.expr(guard);
+                        }
                         this.block(&arm.block);
                     });
                 }
@@ -657,9 +667,17 @@ impl Backwards<'_> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 let after = live.clone();
-                for arm in arms.iter_mut() {
+                // An arm whose guard is false goes on to the next arms, what they use is
+                // live in its guard too. So they're walked last to first
+                let mut later = after.clone();
+                for arm in arms.iter_mut().rev() {
                     let mut in_arm = after.clone();
                     self.block(&mut arm.block, &mut in_arm);
+                    if let Some(guard) = &mut arm.guard {
+                        in_arm.extend(later.iter().cloned());
+                        self.expr(guard, &mut in_arm);
+                    }
+                    later.extend(in_arm.iter().cloned());
                     live.extend(in_arm);
                 }
                 self.expr(scrutinee, live);
@@ -711,7 +729,7 @@ fn root(expr: &Expr) -> Option<&str> {
 
 /// Calls `f` with each expression directly in `expr`, without the ones in its
 /// blocks or patterns, in the order they're written.
-fn for_each_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+pub(crate) fn for_each_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     match &expr.kind {
         ExprKind::Convert { value, .. } | ExprKind::EnumInit { value, .. } => f(value),
         ExprKind::SliceOf(inner) | ExprKind::Negation(inner) | ExprKind::Not(inner) | ExprKind::Unique(inner)
@@ -801,6 +819,9 @@ fn declarations(stmts: &[Stmt], found: &mut Vec<(Span, String)>) {
             ExprKind::Match { scrutinee, arms } => {
                 in_expr(scrutinee, found);
                 for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        in_expr(guard, found);
+                    }
                     in_block(&arm.block, found);
                 }
             }
@@ -915,7 +936,9 @@ impl LookedAt<'_> {
                     pattern_names(&arm.pattern, &mut names);
                     !names.is_empty()
                 });
-                part(scrutinee, kept || binds) && arms.iter().all(|arm| self.block(&arm.block, kept))
+                // A guard is only looked at, like an `if` condition
+                part(scrutinee, kept || binds) && arms.iter().all(|arm|
+                    arm.guard.as_ref().is_none_or(|guard| self.expr(guard, false)) && self.block(&arm.block, kept))
             }
             ExprKind::If { condition, then_block, else_block } => {
                 self.expr(condition, false) && self.block(then_block, kept)
